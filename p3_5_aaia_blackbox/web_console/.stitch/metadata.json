@@ -1,0 +1,22 @@
+{
+  "projectId": "4771269373630580639",
+  "projectTitle": "Quant AAIA Blackbox Console",
+  "designSystem": "assets/db4c951e81c64ba784895dbdf7d4d831",
+  "activeScreenId": "fb06fb6fd8ee408483758ce32fb808be",
+  "screens": [
+    {
+      "screenId": "fcde02a621e0476c887facf35b8d3b94",
+      "title": "Quant Team 全栈指挥中心 V3 (布局基线)",
+      "deviceType": "DESKTOP",
+      "screenshot": ".stitch/designs/quant_ops_command_center_v3_overview.png",
+      "html": ".stitch/designs/quant_ops_command_center_v3_overview.html"
+    },
+    {
+      "screenId": "fb06fb6fd8ee408483758ce32fb808be",
+      "title": "Quant Team 全栈指挥中心 V3 · 冷钢石墨架构终端 (方案 B 视觉定稿)",
+      "deviceType": "DESKTOP",
+      "screenshot": ".stitch/designs/v3_style_b_graphite.png",
+      "html": ".stitch/designs/v3_style_b_graphite.html"
+    }
+  ]
+}

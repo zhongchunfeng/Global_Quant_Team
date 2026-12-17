@@ -1,0 +1,768 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Quant Team 全栈指挥中心 V3</title>
+  <link rel="stylesheet" href="/static/styles.css?v=3.4" />
+</head>
+<body>
+  <!-- 顶部单行指挥栏 -->
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand-icon" aria-hidden="true">Q</div>
+      <span class="brand-title">Quant Team 全栈指挥中心</span>
+      <span class="tag-nuc">NUC :8710</span>
+    </div>
+
+    <div class="topbar-center" id="topbar-telemetry">
+      <span class="telemetry-pill" id="pill-mac"><span class="dot"></span>Mac: 探测中</span>
+      <span class="telemetry-pill" id="pill-nuc"><span class="dot"></span>NUC: 探测中</span>
+      <span class="telemetry-pill mono" id="pill-hk"><span class="dot"></span>HK MT5: --</span>
+      <span class="telemetry-pill" id="pill-chain"><span class="dot"></span>A1链: --</span>
+    </div>
+
+    <div class="topbar-right">
+      <a class="btn btn-sm" id="btn-top-n8n" href="https://n8n.quuda.com" target="_blank" rel="noopener noreferrer">打开自动化编排平台 ↗</a>
+      <button class="btn btn-sm btn-icon" id="btn-global-refresh" title="刷新全站遥测">↻</button>
+      <span class="user-pill" id="user-badge">Human CIO · 未登录</span>
+      <button class="btn btn-sm" id="btn-logout">退出</button>
+    </div>
+  </header>
+
+  <div class="shell">
+    <!-- 左侧 6 项系统功能模块 + 最近归档 -->
+    <aside class="sidebar">
+      <div>
+        <div class="sidebar-label">系统功能模块</div>
+        <nav class="nav-list" id="sidebar-nav">
+          <button class="nav-item active" data-view="overview">
+            <span class="nav-item-left"><span>⊞</span><span>总览与快捷控制台</span></span>
+          </button>
+          <button class="nav-item" data-view="hermes">
+            <span class="nav-item-left"><span>◎</span><span>智能体矩阵 (10 席)</span></span>
+          </button>
+          <button class="nav-item" data-view="n8n">
+            <span class="nav-item-left"><span>⇄</span><span>自动化编排拓扑 (WF-01~09)</span></span>
+          </button>
+          <button class="nav-item" data-view="infra">
+            <span class="nav-item-left"><span>⌘</span><span>基础设施巡检 (P0–P1)</span></span>
+            <span class="nav-badge">2</span>
+          </button>
+          <button class="nav-item" data-view="pipeline">
+            <span class="nav-item-left"><span>▤</span><span>行情与研究流水线 (P3)</span></span>
+            <span class="nav-badge">3</span>
+          </button>
+          <button class="nav-item" data-view="audit">
+            <span class="nav-item-left"><span>🛡</span><span>智能体审计</span></span>
+            <span class="nav-badge amber">3</span>
+          </button>
+        </nav>
+      </div>
+
+      <div>
+        <div class="sidebar-label">最近底稿与执行归档</div>
+        <div class="archive-list" id="sidebar-archives">
+          <div class="card-sub" style="padding:6px 10px;">登录后自动加载归档...</div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- 右侧动态视图区（6 个独立解耦模块） -->
+    <main class="main">
+      <!-- ==================== 视图 1：V3 精简总览（聚焦今日新闻与情报） ==================== -->
+      <section id="view-overview" class="stack">
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">今日情报与宏观资讯总览</h1>
+            <p class="page-sub" id="overview-subtitle">来自 macro / pm / 多智能体实时采集 · 详细工具收归左侧菜单</p>
+          </div>
+          <div class="header-actions">
+            <input type="date" class="input" id="overview-date" style="width:155px;" />
+            <button class="btn btn-primary btn-sm" id="btn-refresh-overview">↻ 刷新今日资讯</button>
+          </div>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-top"><span>今日宏观/高危事件</span><span class="badge amber" id="kpi-macro-badge">WF-02</span></div>
+            <div class="kpi-value" id="kpi-macro-count">--</div>
+            <div class="kpi-foot" id="kpi-macro-foot">等待加载 blackout_events</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-top"><span>账户净值与心跳</span><span class="badge green" id="kpi-hb-badge">MT5 Demo</span></div>
+            <div class="kpi-value" id="kpi-equity">--</div>
+            <div class="kpi-foot" id="kpi-hb-foot">等待加载 account_snapshot</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-top"><span>今日智能体产出</span><span class="badge blue">黑匣子</span></div>
+            <div class="kpi-value" id="kpi-today-decisions">--</div>
+            <div class="kpi-foot" id="kpi-pending-g4">待 CIO 终审 -- 项</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-top"><span>系统与合规状态</span><span class="badge green" id="kpi-compliance-badge">VERIFIED</span></div>
+            <div class="kpi-value green" id="kpi-health-text">--</div>
+            <div class="kpi-foot" id="kpi-health-foot">10 席智能体 · SHA-256 链校验</div>
+          </div>
+        </div>
+
+        <div class="overview-grid">
+          <div class="stack">
+            <div class="card">
+              <div class="card-header">
+                <h2 class="card-title">今日宏观财经新闻与禁交易窗口（WF-02 · macro 采集）</h2>
+                <span class="card-sub" id="macro-count-label">-- 项重点</span>
+              </div>
+              <div id="overview-macro-list">
+                <div class="card-sub">正在读取今日宏观禁交易事件...</div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h2 class="card-title">今日智能体最新动态与研究情报流（Research / IC / Audit）</h2>
+                <span class="card-sub">实时同步</span>
+              </div>
+              <div id="overview-agent-feed">
+                <div class="card-sub">正在读取最新决策与研究动态...</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="stack">
+            <div class="card">
+              <div class="card-header">
+                <h2 class="card-title">今日 PM 每日运营日结简报</h2>
+                <span class="badge green" id="pm-briefing-time">WF-04</span>
+              </div>
+              <div class="briefing-body" id="overview-pm-briefing">等待加载最新 WF-04 运营日结简报...</div>
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-top:10px;">
+                <span class="card-sub">Trace ID</span>
+                <span class="mono badge" id="pm-briefing-trace">--</span>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h2 class="card-title">模块快捷入口</h2>
+                <span class="card-sub">按需进入详细视图</span>
+              </div>
+              <button class="quick-link-row" data-jump="hermes"><span>进入智能体 10 席状态监控</span><span>→</span></button>
+              <button class="quick-link-row" data-jump="n8n"><span>查看自动化编排流程图 (WF-01~09)</span><span>→</span></button>
+              <button class="quick-link-row" data-jump="pipeline"><span>运行行情回补与门禁压测</span><span>→</span></button>
+              <button class="quick-link-row" data-jump="audit"><span>打开智能体审计与 CIO 签字</span><span>→</span></button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== 视图 2：Hermes 智能体矩阵 (10 席) ==================== -->
+      <section id="view-hermes" class="stack hidden">
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">智能体实时状态矩阵（NUC 7 席 + Mac 3 席）</h1>
+            <p class="page-sub">并发探测 10 个独立 Profile 的 /health 端点（零 LLM Token 消耗），实时监控节点在线率与延迟</p>
+          </div>
+          <div class="header-actions">
+            <span class="badge green" id="hermes-summary-badge">-- / 10 在线</span>
+            <button class="btn btn-primary btn-sm" id="btn-probe-hermes">↻ 一键探活全部 10 席 (/health)</button>
+          </div>
+        </div>
+
+        <div class="hermes-split">
+          <div class="node-panel">
+            <div class="card-header" style="margin-bottom:4px;">
+              <h2 class="card-title">NUC 24×7 控制与审计面 · 7 席 (172.17.0.1:8643–8649)</h2>
+              <span class="card-sub">Docker Bridge 隔离网络</span>
+            </div>
+            <div class="agent-grid-nuc" id="hermes-nuc-grid"></div>
+          </div>
+
+          <div class="node-panel">
+            <div class="card-header" style="margin-bottom:4px;">
+              <h2 class="card-title">Mac M5 Pro 算力面 · 3 席</h2>
+              <span class="card-sub mono">100.91.179.27:8651–8653</span>
+            </div>
+            <div class="card-sub mono">oMLX :8888 · Qwen4-35B-A3B-4bit</div>
+            <div class="agent-grid-mac" id="hermes-mac-grid"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">核心非 LLM 确定性服务探活（无 AI 介入层）</h2>
+          </div>
+          <div class="grid-3" id="infra-services-grid"></div>
+        </div>
+      </section>
+
+      <!-- ==================== 视图 3：n8n 自动化编排拓扑 (WF-01~09) ==================== -->
+      <section id="view-n8n" class="stack hidden">
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">自动化编排逻辑拓扑与工作流入口 (WF-01 ~ WF-09)</h1>
+            <p class="page-sub">展示数据采集底座与策略 Stage-Gate (G0→G5) 顺序流水线依赖关系，支持直达编排画布与快捷触发</p>
+          </div>
+          <div class="header-actions">
+            <a class="btn btn-primary btn-sm" id="link-n8n-public" href="https://n8n.quuda.com" target="_blank" rel="noopener noreferrer">进入自动化公网控制台 ↗</a>
+            <a class="btn btn-sm" id="link-n8n-lan" href="http://100.75.93.73:5678" target="_blank" rel="noopener noreferrer">内网直连 (:5678) ↗</a>
+            <button class="btn btn-sm" id="btn-refresh-n8n">↻ 刷新状态</button>
+          </div>
+        </div>
+
+        <div class="card stack">
+          <div class="flow-box">
+            <div class="flow-lane-title">
+              <span>● 泳道一：数据采集与运维监控闭环（24×5 / 每日定时）</span>
+              <span class="card-sub">实线：已上线运行 ｜ 虚线：P4 演进预留</span>
+            </div>
+            <svg class="flow-svg" viewBox="0 0 1080 215" xmlns="http://www.w3.org/2000/svg">
+              <defs>
+                <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#1d4ed8" />
+                </marker>
+                <marker id="arr-gray" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8" />
+                </marker>
+              </defs>
+              <!-- WF-01 -->
+              <rect x="12" y="10" width="290" height="50" rx="6" fill="#ffffff" stroke="#d0d7e2" stroke-width="1.2" />
+              <rect x="22" y="21" width="48" height="28" rx="4" fill="#e0ebff" />
+              <text x="46" y="39" text-anchor="middle" font-size="11" font-weight="700" fill="#1d4ed8" font-family="monospace">WF-01</text>
+              <text x="80" y="32" font-size="13" font-weight="700" fill="#0f172a">同源行情入库</text>
+              <text x="80" y="49" font-size="11" fill="#059669" font-family="monospace" id="svg-wf01-meta">market_bars · 加载中</text>
+
+              <!-- WF-02 -->
+              <rect x="12" y="74" width="290" height="50" rx="6" fill="#ffffff" stroke="#d0d7e2" stroke-width="1.2" />
+              <rect x="22" y="85" width="48" height="28" rx="4" fill="#e0ebff" />
+              <text x="46" y="103" text-anchor="middle" font-size="11" font-weight="700" fill="#1d4ed8" font-family="monospace">WF-02</text>
+              <text x="80" y="96" font-size="13" font-weight="700" fill="#0f172a">宏观禁交日历</text>
+              <text x="80" y="113" font-size="11" fill="#059669" font-family="monospace" id="svg-wf02-meta">blackout_events · 加载中</text>
+
+              <!-- WF-07 -->
+              <rect x="12" y="138" width="290" height="50" rx="6" fill="#ffffff" stroke="#d0d7e2" stroke-width="1.2" />
+              <rect x="22" y="149" width="48" height="28" rx="4" fill="#e0ebff" />
+              <text x="46" y="167" text-anchor="middle" font-size="11" font-weight="700" fill="#1d4ed8" font-family="monospace">WF-07</text>
+              <text x="80" y="160" font-size="13" font-weight="700" fill="#0f172a">心跳断链监控</text>
+              <text x="80" y="177" font-size="11" fill="#059669" font-family="monospace" id="svg-wf07-meta">account_snapshot · 加载中</text>
+
+              <!-- 汇聚曲线 -->
+              <path d="M 302 35 C 370 35, 385 99, 455 99" fill="none" stroke="#1d4ed8" stroke-width="1.8" marker-end="url(#arr-blue)" />
+              <path d="M 302 99 L 455 99" fill="none" stroke="#1d4ed8" stroke-width="1.8" marker-end="url(#arr-blue)" />
+              <path d="M 302 163 C 370 163, 385 99, 455 99" fill="none" stroke="#1d4ed8" stroke-width="1.8" marker-end="url(#arr-blue)" />
+
+              <!-- quant_ops 总线（冷钢石墨主核） -->
+              <rect x="465" y="66" width="205" height="66" rx="8" fill="#111317" stroke="#272b33" stroke-width="1.2" />
+              <text x="567" y="95" text-anchor="middle" font-size="14" font-weight="700" fill="#f8fafc" font-family="monospace">quant_ops (PG16)</text>
+              <text x="567" y="116" text-anchor="middle" font-size="11.5" fill="#94a3b8">同源数据总线 · 哈希链黑匣子</text>
+
+              <!-- 输出到 WF-04 -->
+              <path d="M 670 99 L 748 99" fill="none" stroke="#1d4ed8" stroke-width="1.8" marker-end="url(#arr-blue)" />
+
+              <!-- WF-04 -->
+              <rect x="758" y="60" width="305" height="78" rx="8" fill="#ffffff" stroke="#d0d7e2" stroke-width="1.2" />
+              <rect x="772" y="72" width="50" height="22" rx="4" fill="#e0ebff" />
+              <text x="797" y="87" text-anchor="middle" font-size="11" font-weight="700" fill="#1d4ed8" font-family="monospace">WF-04</text>
+              <rect x="830" y="72" width="115" height="22" rx="4" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1" />
+              <text x="887" y="87" text-anchor="middle" font-size="11" font-weight="700" fill="#059669">ACTIVE · 飞书日报</text>
+              <text x="772" y="113" font-size="13.5" font-weight="700" fill="#0f172a">PM 每日运营日结</text>
+              <text x="772" y="129" font-size="11" fill="#64748b" font-family="monospace" id="svg-wf04-meta">最近运行: --</text>
+
+              <!-- 跨泳道依赖提示 -->
+              <text x="235" y="206" font-size="11" fill="#434655">↓ WF-01 同源 K 线注入 → WF-05 策略状态机门禁</text>
+              <text x="640" y="206" font-size="11" fill="#434655">↓ WF-02 宏观禁交 &amp; WF-07 心跳断链 → WF-03 实盘风控护栏 (P4)</text>
+            </svg>
+          </div>
+
+          <div class="flow-box">
+            <div class="flow-lane-title">
+              <span>● 泳道二：策略研发 → 门禁验收 (G0–G3) → 投委会 (G4) → 人类 CIO (G5) → 实盘执行顺序流水线</span>
+              <span class="card-sub">严格 Stage-Gate 防跳关</span>
+            </div>
+            <svg class="flow-svg" viewBox="0 0 1080 128" xmlns="http://www.w3.org/2000/svg">
+              <!-- WF-09 -->
+              <rect x="10" y="14" width="154" height="98" rx="9" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.3" />
+              <text x="22" y="34" font-size="11" font-weight="700" fill="#0037b0" font-family="monospace">WF-09</text>
+              <text x="22" y="55" font-size="13" font-weight="700" fill="#131b2e">Mac 算力队列派发</text>
+              <text x="22" y="74" font-size="11" fill="#64697d">Qwen4-35B 研究</text>
+              <text x="22" y="96" font-size="10.5" fill="#006c4a" font-family="monospace" id="svg-wf09-meta">queued:0 done:0</text>
+              <path d="M 164 63 L 188 63" stroke="#1d4ed8" stroke-width="2" marker-end="url(#arr-blue)" />
+
+              <!-- WF-05 -->
+              <rect x="194" y="14" width="154" height="98" rx="9" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.3" />
+              <text x="206" y="34" font-size="11" font-weight="700" fill="#0037b0" font-family="monospace">WF-05</text>
+              <text x="206" y="55" font-size="13" font-weight="700" fill="#131b2e">策略状态机门禁</text>
+              <text x="206" y="74" font-size="11" fill="#64697d">G0→G1→G2→G3</text>
+              <text x="206" y="96" font-size="10.5" fill="#006c4a" font-family="monospace" id="svg-wf05-meta">ACTIVE · 防跳关</text>
+              <path d="M 348 63 L 372 63" stroke="#1d4ed8" stroke-width="2" marker-end="url(#arr-blue)" />
+
+              <!-- WF-06 -->
+              <rect x="378" y="14" width="154" height="98" rx="9" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.3" />
+              <text x="390" y="34" font-size="11" font-weight="700" fill="#0037b0" font-family="monospace">WF-06</text>
+              <text x="390" y="55" font-size="13" font-weight="700" fill="#131b2e">投委会四方评审</text>
+              <text x="390" y="74" font-size="11" fill="#64697d">G4 四席对抗</text>
+              <text x="390" y="96" font-size="10.5" fill="#006c4a" font-family="monospace" id="svg-wf06-meta">ACTIVE · 黑匣子</text>
+              <path d="M 532 63 L 556 63" stroke="#1d4ed8" stroke-width="2" marker-end="url(#arr-blue)" />
+
+              <!-- HITL -->
+              <rect x="562" y="14" width="154" height="98" rx="9" fill="#fff7ed" stroke="#9a3412" stroke-width="1.6" />
+              <rect x="574" y="22" width="44" height="18" rx="4" fill="#9a3412" />
+              <text x="596" y="35" text-anchor="middle" font-size="10.5" font-weight="700" fill="#ffffff" font-family="monospace">HITL</text>
+              <text x="574" y="57" font-size="13" font-weight="700" fill="#131b2e">人类 CIO 终审签字</text>
+              <text x="574" y="76" font-size="11" fill="#8d4b00">02_record_cio_signoff</text>
+              <text x="574" y="96" font-size="10.5" font-weight="700" fill="#8d4b00">G5 人工硬红线</text>
+              <path d="M 716 63 L 740 63" stroke="#94a3b8" stroke-width="2" stroke-dasharray="4 4" marker-end="url(#arr-gray)" />
+
+              <!-- WF-03 (P4) -->
+              <rect x="746" y="14" width="154" height="98" rx="9" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.3" stroke-dasharray="5 4" />
+              <text x="758" y="34" font-size="11" font-weight="700" fill="#64748b" font-family="monospace">WF-03</text>
+              <text x="758" y="55" font-size="13" font-weight="700" fill="#475569">MT5 模拟/实盘执行</text>
+              <text x="758" y="74" font-size="11" fill="#64748b">L1/L2/L3 硬风控</text>
+              <text x="758" y="96" font-size="10.5" fill="#64748b">P4 规划 · 虚线预留</text>
+              <path d="M 900 63 L 924 63" stroke="#94a3b8" stroke-width="2" stroke-dasharray="4 4" marker-end="url(#arr-gray)" />
+
+              <!-- WF-08 (P4) -->
+              <rect x="930" y="14" width="140" height="98" rx="9" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.3" stroke-dasharray="5 4" />
+              <text x="942" y="34" font-size="11" font-weight="700" fill="#64748b" font-family="monospace">WF-08</text>
+              <text x="942" y="55" font-size="13" font-weight="700" fill="#475569">绩效归因复盘</text>
+              <text x="942" y="74" font-size="11" fill="#64748b">实盘滑点对账</text>
+              <text x="942" y="96" font-size="10.5" fill="#64748b">P4 规划 · 虚线预留</text>
+            </svg>
+          </div>
+
+          <div class="grid-2">
+            <div class="node-panel">
+              <div class="card-header" style="margin-bottom:10px;">
+                <h3 class="card-title">快捷发起 WF-06 投委会四方对抗评审</h3>
+                <span class="badge blue">Webhook</span>
+              </div>
+              <div class="form-group">
+                <label class="form-label">目标策略 ID</label>
+                <select class="select" id="wf06-strategy-select"></select>
+              </div>
+              <div class="form-group">
+                <label class="form-label">研究说明 / 评审备注</label>
+                <input class="input" id="wf06-report-text" value="由 Quant Team 全栈指挥中心发起 G4 投委会四方评审与黑匣子存证。" />
+              </div>
+              <button class="btn btn-primary" id="btn-run-wf06">▶ 立即发起 WF-06 投委会评审</button>
+            </div>
+
+            <div class="node-panel">
+              <div class="card-header" style="margin-bottom:10px;">
+                <h3 class="card-title">向 WF-09 队列投递 Mac 研究任务</h3>
+                <span class="badge green">research_queue</span>
+              </div>
+              <div class="form-row">
+                <div class="form-group">
+                  <label class="form-label">策略 ID / 主题标识</label>
+                  <input class="input mono" id="wf09-strategy-id" value="xau_research_web" />
+                </div>
+                <div class="form-group">
+                  <label class="form-label">目标 Mac 角色</label>
+                  <select class="select" id="wf09-agent">
+                    <option value="researcher">researcher (策略研究)</option>
+                    <option value="constructor">constructor (组合构建)</option>
+                    <option value="quantdev">quantdev (策略编码)</option>
+                  </select>
+                </div>
+              </div>
+              <div class="form-group">
+                <label class="form-label">任务描述</label>
+                <input class="input" id="wf09-task" value="请用三句话总结黄金突破策略在美盘高波动时段的假突破过滤思路。" />
+              </div>
+              <button class="btn" id="btn-run-wf09">＋ 投递任务至 WF-09 队列</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== 视图 4：基础设施巡检 (P0–P1) ==================== -->
+      <section id="view-infra" class="stack hidden">
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">基础设施与跨境连通性巡检 (P0–P1)</h1>
+            <p class="page-sub">对应 p0_setup 与 p1_hk_bridge Python 验收脚本，实时验证模型 Tool Calling 稳定性与 HK MT5 跨境桥接</p>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">模型 Tool Calling 冒烟压测</h2>
+              <span class="badge mono">04_smoke_test_tool_calling.py</span>
+            </div>
+            <div class="form-row">
+              <div class="form-group">
+                <label class="form-label">测试目标节点</label>
+                <select class="select" id="smoke-target">
+                  <option value="mac_omlx">Mac 算力 (Qwen4-35B-A3B-4bit)</option>
+                  <option value="validator">NUC validator (deepseek-reasoner)</option>
+                  <option value="risk">NUC risk (deepseek-reasoner)</option>
+                  <option value="pm">NUC pm (deepseek-chat)</option>
+                  <option value="compliance">NUC compliance (deepseek-chat)</option>
+                  <option value="cio-advisor">NUC cio-advisor (gemini-4-carbon)</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label class="form-label">压测轮次 (1–30)</label>
+                <input type="number" class="input mono" id="smoke-rounds" value="5" min="1" max="30" />
+              </div>
+            </div>
+            <button class="btn btn-primary" id="btn-run-smoke">▶ 运行 Tool Calling 冒烟压测</button>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">HK MT5 跨境心跳与延迟探针</h2>
+              <span class="badge mono">02_nuc_heartbeat_test.py</span>
+            </div>
+            <p class="card-sub" style="margin-bottom:18px;">
+              通过 Tailscale 隧道向香港执行桥 (<span class="mono">100.84.210.46:8700</span>) 发送 HMAC-SHA256 签名请求，校验只读账户快照、余额净值及跨境往返 RTT。
+            </p>
+            <button class="btn btn-primary" id="btn-run-heartbeat">▶ 执行 HK MT5 跨境心跳探针</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">HK MT5 链路根因诊断与 IPC 一键自愈</h2>
+              <p class="card-sub">
+                分层定位 NUC 签名中继 → HK 执行桥 → MT5 IPC 通道 (-10001) → 核心品种报价；支持零 SSH 受控重连与自动复检（严守 Frozen 锁仓红线）
+              </p>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <span class="badge mono" id="hk-diag-root-badge">待诊断</span>
+              <span class="badge mono">03_hk_mt5_diagnose_and_heal.py</span>
+            </div>
+          </div>
+
+          <div id="hk-diag-hops" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;margin-bottom:16px;">
+            <div class="agent-tile">
+              <div class="agent-tile-head">
+                <span class="agent-name"><span class="dot"></span>1. NUC 签名中继 (:8701)</span>
+                <span class="agent-lat">待检测</span>
+              </div>
+              <div class="agent-meta">点击下方“全链路根因诊断”获取实时分层遥测</div>
+            </div>
+            <div class="agent-tile">
+              <div class="agent-tile-head">
+                <span class="agent-name"><span class="dot"></span>2. HK MT5 执行桥 (:8700)</span>
+                <span class="agent-lat">待检测</span>
+              </div>
+              <div class="agent-meta">Tailscale 跨境隧道与执行桥进程存活</div>
+            </div>
+            <div class="agent-tile">
+              <div class="agent-tile-head">
+                <span class="agent-name"><span class="dot"></span>3. MT5 IPC 与账户会话</span>
+                <span class="agent-lat">待检测</span>
+              </div>
+              <div class="agent-meta">精准识别 (-10001) IPC 断线与券商连接态</div>
+            </div>
+            <div class="agent-tile">
+              <div class="agent-tile-head">
+                <span class="agent-name"><span class="dot"></span>4. 核心品种与报价校验</span>
+                <span class="agent-lat">待检测</span>
+              </div>
+              <div class="agent-meta">核验 XAUUSD-ECN / NAS100. 订阅与最新 K 线</div>
+            </div>
+          </div>
+
+          <div class="form-row" style="align-items:flex-end;">
+            <div class="form-group">
+              <label class="form-label">诊断校验品种（逗号分隔）</label>
+              <input type="text" class="input mono" id="hk-diag-symbols" value="XAUUSD-ECN,NAS100." />
+            </div>
+            <div class="form-group" style="display:flex;align-items:center;padding-bottom:8px;">
+              <label class="checkbox-row">
+                <input type="checkbox" id="hk-heal-force" />
+                <span>缩短重连冷却至 5s（默认 15s 防风暴保护）</span>
+              </label>
+            </div>
+          </div>
+
+          <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;">
+            <button class="btn btn-primary" id="btn-run-hk-diagnose">▶ 执行全链路根因诊断（只读）</button>
+            <button class="btn btn-danger" id="btn-run-hk-heal">↻ 一键重连 MT5 IPC 并复检</button>
+          </div>
+
+          <details style="margin-top:16px;padding-top:12px;border-top:1px solid var(--border-subtle);">
+            <summary style="cursor:pointer;font-size:12px;color:var(--text-muted);">
+              HK 宿主机兜底重启命令（仅当诊断为 <code class="mono">HK_BRIDGE_UNREACHABLE</code> 即 HK 执行桥进程本身离线时使用）
+            </summary>
+            <div style="margin-top:10px;display:flex;flex-direction:column;gap:8px;">
+              <pre class="mono" id="hk-fallback-cmd" style="margin:0;padding:12px;background:var(--bg-terminal,#0c1015);border:1px solid var(--border-subtle);border-radius:4px;font-size:12px;overflow-x:auto;color:var(--text-primary);">Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like "*uvicorn*mt5_bridge*" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+C:\Quant\p1_hk_bridge\start_bridge.ps1 -BindHost 100.84.210.46 -NucTailscaleIp 100.75.93.73</pre>
+              <div>
+                <button class="btn btn-sm" id="btn-copy-hk-fallback">复制 HK 兜底 PowerShell 命令</button>
+              </div>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <!-- ==================== 视图 5：行情与研究流水线 (P3) ==================== -->
+      <section id="view-pipeline" class="stack hidden">
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">行情数据回补与研究门禁压测流水线 (P3)</h1>
+            <p class="page-sub">对应 p3_research_pipeline 三大核心脚本，支持同源 K 线回补、4 大金丝雀防作弊测试与 G0→G4 端到端验收</p>
+          </div>
+        </div>
+
+        <div class="grid-3">
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">同源历史 K 线回补</h2>
+              <span class="badge mono">02_backfill_historical_bars.py</span>
+            </div>
+            <div class="form-row">
+              <div class="form-group">
+                <label class="form-label">目标品种</label>
+                <select class="select" id="backfill-symbol">
+                  <option value="">全部已注册品种</option>
+                  <option value="XAUUSD-ECN">XAUUSD-ECN</option>
+                  <option value="NAS100.">NAS100.</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label class="form-label">每周期拉取根数</label>
+                <input type="number" class="input mono" id="backfill-count" value="500" min="10" max="5000" />
+              </div>
+            </div>
+            <button class="btn btn-primary" id="btn-run-backfill">▶ 回补历史 K 线并更新点差基线</button>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">4 大金丝雀防作弊压测</h2>
+              <span class="badge mono">04_test_canary_traps.py</span>
+            </div>
+            <div class="pill-row">
+              <span class="badge amber">Trap 0 防跳关</span>
+              <span class="badge amber">Trap 1 AST未来函数</span>
+              <span class="badge amber">Trap 2 无止损</span>
+              <span class="badge amber">Trap 3 OOS崩盘</span>
+            </div>
+            <p class="card-sub" style="margin-bottom:14px;">自动向 WF-05 注入 4 个已知有毒策略，验证确定性沙盒 100% 截杀并投递 1 条 WF-09 联调任务。</p>
+            <button class="btn btn-primary" id="btn-run-canary">▶ 运行 4 大金丝雀陷阱压测</button>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">G0→G4 基线端到端验收</h2>
+              <span class="badge mono">05_test_baseline_g0_g4.py</span>
+            </div>
+            <p class="card-sub" style="margin-bottom:18px;">
+              使用合法黄金唐奇安突破策略完整走通：IS 筛选 → G0 立项 → G1 AST → G2 回测 → G3 OOS 盲测 → WF-06 投委会四方评审（约需 1–3 分钟，终端实时流式输出）。
+            </p>
+            <button class="btn btn-primary" id="btn-run-baseline">▶ 执行 G0→G4 端到端贯通验收</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== 视图 6：智能体审计（原 AAIA 黑匣子与 CIO 终审） ==================== -->
+      <section id="view-audit" class="stack hidden">
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">智能体审计 · 决策黑匣子与人类终审 (AAIA)</h1>
+            <p class="page-sub">对应 03_aaia_audit_runner.py / 04_explain_decision.py / 02_record_cio_signoff.py，防篡改哈希链验真与全链路溯源</p>
+          </div>
+        </div>
+
+        <div class="grid-3">
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">AAIA 7 域合规审计</h2>
+              <span class="badge mono">03_aaia_audit_runner.py</span>
+            </div>
+            <div class="form-group">
+              <label class="form-label">业务核查窗口（天，A1 始终全表验签）</label>
+              <input type="number" class="input mono" id="audit-days" value="30" min="1" max="365" />
+            </div>
+            <div class="pill-row">
+              <span class="badge green">A1 哈希链</span>
+              <span class="badge green">A2 密钥防泄</span>
+              <span class="badge blue">A3 三道防线</span>
+              <span class="badge blue">A4 OOS隔离</span>
+              <span class="badge blue">A5 HITL闭环</span>
+              <span class="badge">A6 CoT</span>
+              <span class="badge">A7 供应链</span>
+            </div>
+            <button class="btn btn-primary" id="btn-run-audit" style="width:100%;">▶ 立即执行 AAIA 全域合规审计</button>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">人类决策溯源问询</h2>
+              <span class="badge mono">04_explain_decision.py</span>
+            </div>
+            <div class="form-row">
+              <div class="form-group">
+                <label class="form-label">策略 ID（可选）</label>
+                <input class="input mono" id="exp-strategy-id" placeholder="如 xau_donchian_..." />
+              </div>
+              <div class="form-group">
+                <label class="form-label">Trace ID / Job ID（可选）</label>
+                <input class="input mono" id="exp-trace-id" placeholder="wf06_... 或 job_..." />
+              </div>
+            </div>
+            <div class="form-row">
+              <div class="form-group">
+                <label class="form-label">日期 (CST)</label>
+                <input type="date" class="input" id="exp-date" />
+              </div>
+              <div class="form-group">
+                <label class="form-label">工作流过滤</label>
+                <select class="select" id="exp-workflow">
+                  <option value="">全部工作流</option>
+                  <option value="WF-06">WF-06 (投委会)</option>
+                  <option value="WF-09">WF-09 (Mac研发)</option>
+                  <option value="WF-04">WF-04 (PM日报)</option>
+                  <option value="WF-02">WF-02 (宏观日历)</option>
+                  <option value="HITL">HITL (人类签字)</option>
+                </select>
+              </div>
+            </div>
+            <div class="form-group">
+              <label class="checkbox-row">
+                <input type="checkbox" id="exp-ai-summary" />
+                <span>附带只读 AI 原文锚点摘要（默认关闭，防二次幻觉）</span>
+              </label>
+            </div>
+            <div style="display:flex;gap:8px;">
+              <button class="btn btn-primary" id="btn-run-explain" style="flex:1;">生成决策溯源卷宗</button>
+              <button class="btn" id="btn-run-explain-latest">最近 3 次</button>
+            </div>
+          </div>
+
+          <div class="card" style="border-color:var(--red-border);">
+            <div class="card-header">
+              <h2 class="card-title" style="color:var(--red);">人类 CIO 终审签字 (HITL)</h2>
+              <span class="badge red mono">写入操作</span>
+            </div>
+            <div class="danger-banner">
+              不可变哈希链写入操作：审批理由与结论永久落库 agent_decision_log，默认拦截存在二防否决票的策略推进 G5。
+            </div>
+            <p class="card-sub" style="margin-bottom:16px;">
+              点击下方按钮打开受二次口令保护的终审签字弹窗，可选择批准/驳回策略、核定资金上限或推进至 G5 模拟盘准入。
+            </p>
+            <button class="btn btn-danger" id="btn-open-signoff-modal" style="width:100%;">✍ 打开 CIO 终审签字弹窗 (02_record_cio_signoff.py)</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== 统一实时执行终端与 Markdown 报告工作台（在非总览页展示） ==================== -->
+      <section id="workbench-section" class="workbench hidden">
+        <div class="wb-toolbar">
+          <div style="display:flex;align-items:center;gap:10px;min-width:0;">
+            <span class="mono" style="font-size:12.5px;font-weight:700;" id="wb-cmd">尚未执行任务 — 点击上方按钮触发脚本</span>
+            <span class="badge" id="wb-status-badge">空闲</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <div class="wb-tabs">
+              <button class="wb-tab active" data-wbtab="split">65/35 分栏视图</button>
+              <button class="wb-tab" data-wbtab="report">纯报告视图</button>
+              <button class="wb-tab" data-wbtab="terminal">纯终端视图</button>
+              <button class="wb-tab" data-wbtab="json">JSON 证据包</button>
+            </div>
+            <button class="btn btn-sm" id="btn-copy-output">复制输出</button>
+            <a class="btn btn-sm hidden" id="btn-dl-md" href="#" download>下载 .md</a>
+            <a class="btn btn-sm hidden" id="btn-dl-json" href="#" download>下载 .json</a>
+          </div>
+        </div>
+        <div class="wb-body" id="wb-body">
+          <div class="wb-report md-view" id="wb-report-pane">
+            <div class="card-sub">运行 AAIA 审计、决策溯源或点击左侧历史底稿后，此处将自动渲染完整 Markdown 报告（支持安全防 XSS 解析）。</div>
+          </div>
+          <div class="wb-terminal" id="wb-terminal-pane">FORENSIC TERMINAL · stdout/stderr (等待触发脚本...)</div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <footer class="footer">
+    <span>仅限 Tailscale 内网访问 · 零 docker.sock 挂载 · quant_app 最小特权隔离 · 所有触发参数严格白名单校验</span>
+    <span class="mono">Quant Team Ops Console V3</span>
+  </footer>
+
+  <!-- 登录 Modal -->
+  <div class="modal-backdrop hidden" id="login-modal">
+    <div class="modal-card" style="max-width:400px;">
+      <h2 style="margin:0 0 6px;font-size:18px;">Human CIO 零信任登录</h2>
+      <p class="card-sub" style="margin:0 0 16px;">请输入 NUC 控制台 .env 配置的认证账号与密码</p>
+      <div class="form-group">
+        <label class="form-label">用户名</label>
+        <input class="input" id="login-user" value="cio" autocomplete="username" />
+      </div>
+      <div class="form-group">
+        <label class="form-label">密码</label>
+        <input type="password" class="input" id="login-pass" autocomplete="current-password" />
+      </div>
+      <div id="login-error" class="danger-banner hidden"></div>
+      <button class="btn btn-primary" id="btn-do-login" style="width:100%;">认证并进入指挥中心</button>
+    </div>
+  </div>
+
+  <!-- CIO 终审签字二次确认 Modal -->
+  <div class="modal-backdrop hidden" id="signoff-modal">
+    <div class="modal-card">
+      <div class="card-header" style="margin-bottom:10px;">
+        <h2 class="card-title" style="color:var(--red);">✍ 人类 CIO 终审签字（不可变写操作）</h2>
+        <button class="btn btn-sm" id="btn-close-signoff">关闭</button>
+      </div>
+      <div class="danger-banner">
+        此操作将向 agent_decision_log 追加不可删除的 HITL_HUMAN 哈希链签字。请仔细核对策略与理由。
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label class="form-label">目标策略 ID</label>
+          <select class="select" id="so-strategy-id"></select>
+        </div>
+        <div class="form-group">
+          <label class="form-label">审批决定</label>
+          <select class="select" id="so-decision">
+            <option value="reject">驳回 (reject)</option>
+            <option value="approve">批准 (approve)</option>
+          </select>
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label class="form-label">核准资金上限 USD（可选）</label>
+          <input type="number" class="input mono" id="so-capital-cap" placeholder="如 5000" min="0" />
+        </div>
+        <div class="form-group">
+          <label class="form-label">关联 Trace ID（留空自动取最新 WF-06）</label>
+          <input class="input mono" id="so-trace-id" placeholder="可选" />
+        </div>
+      </div>
+      <div class="form-group">
+        <label class="form-label">决策理由（必填，永久写入黑匣子）</label>
+        <textarea class="textarea" id="so-reason" placeholder="请写明批准或驳回的具体风险/指标依据..."></textarea>
+      </div>
+      <div class="form-group" style="display:flex;flex-direction:column;gap:8px;">
+        <label class="checkbox-row">
+          <input type="checkbox" id="so-promote-g5" />
+          <span>批准同时推进 strategy.stage 至 G5（模拟盘准入）</span>
+        </label>
+        <label class="checkbox-row" style="color:var(--red);">
+          <input type="checkbox" id="so-override-veto" />
+          <span>显式特批覆盖二防否决票（将在 AAIA 审计中标红 High 级复盘）</span>
+        </label>
+      </div>
+      <div class="form-group">
+        <label class="form-label">二次确认口令（常规请输入 <code class="mono">CONFIRM</code>；勾选特批请输入 <code class="mono">OVERRIDE-VETO</code>）</label>
+        <input class="input mono" id="so-confirm-phrase" placeholder="输入 CONFIRM" />
+      </div>
+      <div id="signoff-error" class="danger-banner hidden"></div>
+      <div style="display:flex;justify-content:flex-end;gap:10px;">
+        <button class="btn" id="btn-cancel-signoff">取消</button>
+        <button class="btn btn-danger" id="btn-submit-signoff">确认签署不可变 CIO 决议</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=3.4"></script>
+</body>
+</html>

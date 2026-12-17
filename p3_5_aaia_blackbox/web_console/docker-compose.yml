@@ -1,0 +1,49 @@
+services:
+  quant_ops_console:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: quant_ops_console
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    env_file:
+      - .env
+    environment:
+      QUANT_PG_HOST: ${QUANT_PG_HOST:-n8n_postgres}
+      QUANT_PG_PORT: ${QUANT_PG_PORT:-5432}
+      QUANT_PG_DB: ${QUANT_PG_DB:-quant_ops}
+      QUANT_PG_USER: ${QUANT_PG_USER:-quant_app}
+      SCRIPTS_ROOT: /scripts
+      CONSOLE_DATA_DIR: /data
+      N8N_INTERNAL_URL: ${N8N_INTERNAL_URL:-http://n8n_app:5678}
+      N8N_PUBLIC_URL: ${N8N_PUBLIC_URL:-https://n8n.quuda.com}
+      N8N_LAN_URL: ${N8N_LAN_URL:-http://100.75.93.73:5678}
+      BACKTEST_BASE_URL: ${BACKTEST_BASE_URL:-http://host.docker.internal:8702}
+      RELAY_BASE_URL: ${RELAY_BASE_URL:-http://host.docker.internal:8701}
+      HK_BRIDGE_URL: ${HK_BRIDGE_URL:-http://100.84.210.46:8700}
+      NUC_HERMES_HOST: ${NUC_HERMES_HOST:-host.docker.internal}
+      MAC_HERMES_HOST: ${MAC_HERMES_HOST:-100.91.179.27}
+    ports:
+      # 零信任边界：仅绑定 Tailscale 内网 IP 与本机回环，严禁暴露 0.0.0.0
+      - "${CONSOLE_BIND_IP:-100.75.93.73}:${CONSOLE_PORT:-8710}:8710"
+      - "127.0.0.1:${CONSOLE_PORT:-8710}:8710"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      # 最小暴露面：仅按子目录只读挂载脚本，绝不挂载 docker.sock 或宿主机密钥目录
+      - "${HOST_P0_DIR:-/home/spooner/docker/p0_setup}:/scripts/p0_setup:ro"
+      - "${HOST_P1_DIR:-/home/spooner/docker/p1_hk_bridge}:/scripts/p1_hk_bridge:ro"
+      - "${HOST_P3_DIR:-/home/spooner/docker/p3_research_pipeline}:/scripts/p3_research_pipeline:ro"
+      - "${HOST_P35_DIR:-/home/spooner/docker/p3_5_aaia_blackbox}:/scripts/p3_5_aaia_blackbox:ro"
+      # 持久化产出目录（供 Obsidian 同步归档）
+      - "${HOST_P35_DIR:-/home/spooner/docker/p3_5_aaia_blackbox}/audit_reports:/data/audit_reports"
+      - "${HOST_P35_DIR:-/home/spooner/docker/p3_5_aaia_blackbox}/decision_dossiers:/data/decision_dossiers"
+      - "${HOST_P35_DIR:-/home/spooner/docker/p3_5_aaia_blackbox}/task_logs:/data/task_logs"
+    networks:
+      - n8n_shared_net
+
+networks:
+  n8n_shared_net:
+    external: true
+    name: ${N8N_DOCKER_NETWORK:-docker_default}

@@ -1,0 +1,31 @@
+# 放到 /home/spooner/docker/n8n/docker-compose.override.yml
+# 作用：
+# 1. 让 n8n_app 容器能通过 host.docker.internal 访问宿主机上的 Hermes Agent
+# 2. 加固 n8n 容器环境变量访问控制（CISA 合规）
+# 3. 增设 Gitea 轻量代码库（避开 OpenBB 已占用的 3000 端口，绑定 127.0.0.1:3001）
+#
+# 注意：原 docker-compose.yml 中的 ports: "5678:5678" 请手动改为 "127.0.0.1:5678:5678"
+#       (compose override 对 ports 是追加而非覆盖)
+
+services:
+  n8n:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      - N8N_BLOCK_ENV_ACCESS_IN_NODE=true
+      - NODES_EXCLUDE=["n8n-nodes-base.executeCommand"]
+
+  gitea:
+    image: gitea/gitea:1.22-rootless
+    container_name: quant_gitea
+    restart: unless-stopped
+    environment:
+      - GITEA__database__DB_TYPE=sqlite3
+      - GITEA__security__INSTALL_LOCK=true
+      - GITEA__server__ROOT_URL=http://127.0.0.1:3001/
+    volumes:
+      - ./gitea_data:/var/lib/gitea
+      - ./gitea_config:/etc/gitea
+    ports:
+      - "127.0.0.1:3001:3000"
+      - "127.0.0.1:2222:2222"

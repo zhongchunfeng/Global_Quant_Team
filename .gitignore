@@ -1,0 +1,36 @@
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Secrets & local runtime configs (CISA compliance)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pass
+*secret*.json
+*credentials*.json
+
+# Generated runtime artifacts & logs
+*.log
+audit_reports/
+decision_dossiers/
+task_logs/
+*.sqlite
+*.sqlite3
+*.db

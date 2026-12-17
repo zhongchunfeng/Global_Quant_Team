@@ -1,0 +1,140 @@
+{
+  "name": "WF-01_同源历史K线导入",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 15
+            }
+          ]
+        }
+      },
+      "id": "wf01-schedule",
+      "name": "每15分钟触发",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [200, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const targets = [\n  { symbol: \"XAUUSD-ECN\", timeframe: \"M15\", count: 100 },\n  { symbol: \"XAUUSD-ECN\", timeframe: \"H1\",  count: 100 },\n  { symbol: \"NAS100.\",    timeframe: \"M15\", count: 100 },\n  { symbol: \"NAS100.\",    timeframe: \"H1\",  count: 100 }\n];\nreturn targets.map(t => ({ json: t }));"
+      },
+      "id": "wf01-targets",
+      "name": "构造双品种双周期任务",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [420, 300]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "http://host.docker.internal:8701/rates",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "symbol",
+              "value": "={{ $json.symbol }}"
+            },
+            {
+              "name": "timeframe",
+              "value": "={{ $json.timeframe }}"
+            },
+            {
+              "name": "count",
+              "value": "={{ $json.count }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 20000
+        }
+      },
+      "id": "wf01-fetch-rates",
+      "name": "从NUC中继拉取K线",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [660, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const rows = [];\nfor (const item of $input.all()) {\n  const { symbol, timeframe, rates } = item.json;\n  if (!Array.isArray(rates)) continue;\n  for (const r of rates) {\n    rows.push({\n      json: {\n        symbol,\n        timeframe,\n        time: r.time,\n        open: r.open,\n        high: r.high,\n        low: r.low,\n        close: r.close,\n        tick_volume: r.tick_volume,\n        spread: r.spread\n      }\n    });\n  }\n}\nreturn rows;"
+      },
+      "id": "wf01-flatten",
+      "name": "展开K线为独立数据行",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [900, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO market_bars (symbol, timeframe, bar_time, open, high, low, close, tick_volume, spread)\nVALUES ($1, $2, to_timestamp($3), $4, $5, $6, $7, $8, $9)\nON CONFLICT (symbol, timeframe, bar_time) DO UPDATE SET\n  open = EXCLUDED.open,\n  high = EXCLUDED.high,\n  low = EXCLUDED.low,\n  close = EXCLUDED.close,\n  tick_volume = EXCLUDED.tick_volume,\n  spread = EXCLUDED.spread,\n  ingested_at = now();",
+        "options": {
+          "queryReplacement": "={{ $json.symbol }},={{ $json.timeframe }},={{ $json.time }},={{ $json.open }},={{ $json.high }},={{ $json.low }},={{ $json.close }},={{ $json.tick_volume }},={{ $json.spread }}"
+        }
+      },
+      "id": "wf01-pg-upsert",
+      "name": "幂等写入market_bars",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1140, 300]
+    }
+  ],
+  "connections": {
+    "每15分钟触发": {
+      "main": [
+        [
+          {
+            "node": "构造双品种双周期任务",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "构造双品种双周期任务": {
+      "main": [
+        [
+          {
+            "node": "从NUC中继拉取K线",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "从NUC中继拉取K线": {
+      "main": [
+        [
+          {
+            "node": "展开K线为独立数据行",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "展开K线为独立数据行": {
+      "main": [
+        [
+          {
+            "node": "幂等写入market_bars",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Shanghai"
+  }
+}

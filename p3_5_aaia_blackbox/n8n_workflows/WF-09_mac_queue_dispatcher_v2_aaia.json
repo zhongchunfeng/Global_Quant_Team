@@ -1,0 +1,309 @@
+{
+  "name": "WF-09_Mac算力队列异步派发_AAIA黑匣子版",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 2
+            }
+          ]
+        }
+      },
+      "id": "wf09-schedule",
+      "name": "每2分钟轮询队列",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [160, 320]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT job_id, strategy_id, target_agent, stage, payload, attempts\nFROM research_queue\nWHERE status = 'queued' AND attempts < 5\nORDER BY created_at ASC\nLIMIT 1;"
+      },
+      "id": "wf09-pop",
+      "name": "拉取最早待办任务",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [380, 320]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "has-job",
+              "leftValue": "={{ $json.job_id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "wf09-if-job",
+      "name": "是否有待办任务",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [600, 320]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "http://100.91.179.27:8651/health",
+        "options": {
+          "timeout": 5000
+        }
+      },
+      "id": "wf09-probe-mac",
+      "name": "探测Mac算力节点是否在线",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [840, 260],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE research_queue\nSET status = 'running', attempts = attempts + 1, updated_at = now()\nWHERE job_id = $1 AND status = 'queued'\nRETURNING job_id, strategy_id, target_agent, stage, payload, attempts,\n  'wf09_' || job_id || '_try' || attempts AS trace_id,\n  (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint AS started_at_ms;",
+        "options": {
+          "queryReplacement": "={{ $('拉取最早待办任务').first().json.job_id }}"
+        }
+      },
+      "id": "wf09-lock-job",
+      "name": "抢占任务状态为running",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1080, 220]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": { "caseSensitive": true, "typeValidation": "strict" },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.target_agent }}",
+                    "rightValue": "researcher",
+                    "operator": { "type": "string", "operation": "equals" }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "researcher"
+            },
+            {
+              "conditions": {
+                "options": { "caseSensitive": true, "typeValidation": "strict" },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.target_agent }}",
+                    "rightValue": "constructor",
+                    "operator": { "type": "string", "operation": "equals" }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "constructor"
+            },
+            {
+              "conditions": {
+                "options": { "caseSensitive": true, "typeValidation": "strict" },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.target_agent }}",
+                    "rightValue": "quantdev",
+                    "operator": { "type": "string", "operation": "equals" }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "quantdev"
+            }
+          ]
+        }
+      },
+      "id": "wf09-switch-agent",
+      "name": "路由至对应Mac角色",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [1320, 220]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://100.91.179.27:8651/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: \"researcher\", temperature: 0.2, messages: [{ role: \"user\", content: \"严禁调用任何交互式外部终端工具，直接按任务要求输出结构化研发内容。任务参数：\" + JSON.stringify($json.payload) }] }) }}",
+        "options": { "timeout": 120000 }
+      },
+      "id": "wf09-call-researcher",
+      "name": "调用Mac_researcher",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1580, 100],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://100.91.179.27:8652/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: \"constructor\", temperature: 0.2, messages: [{ role: \"user\", content: \"严禁调用任何交互式外部终端工具，直接按任务要求输出组合构建评估。任务参数：\" + JSON.stringify($json.payload) }] }) }}",
+        "options": { "timeout": 120000 }
+      },
+      "id": "wf09-call-constructor",
+      "name": "调用Mac_constructor",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1580, 240],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://100.91.179.27:8653/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: \"quantdev\", temperature: 0.1, messages: [{ role: \"user\", content: \"严禁调用任何交互式外部终端工具，直接严格按 strategy_sdk.BaseStrategy 契约输出可审计策略代码。任务参数：\" + JSON.stringify($json.payload) }] }) }}",
+        "options": { "timeout": 120000 }
+      },
+      "id": "wf09-call-quantdev",
+      "name": "调用Mac_quantdev",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1580, 380],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const MAX_CHARS = 65536;\nconst job = $('抢占任务状态为running').first().json;\nconst resp = $input.first().json || {};\nconst msg = resp?.choices?.[0]?.message || {};\nconst reply = String(msg.content || '');\nif (!reply || /didn't answer after|temporarily unavailable|Provider said:/i.test(reply)) {\n  throw new Error('Upstream LLM unavailable: ' + reply.slice(0, 160));\n}\n\nconst redact = (s) => String(s || '')\n  .replace(/Bearer\\s+[A-Za-z0-9._\\-]{8,}/gi, 'Bearer [REDACTED]')\n  .replace(/sk-[A-Za-z0-9_\\-]{12,}/g, 'sk-[REDACTED]')\n  .replace(/(API_SERVER_KEY|OPENAI_API_KEY|DEEPSEEK_API_KEY|GEMINI_API_KEY)\\s*[:=]\\s*\\S+/gi, '$1=[REDACTED]');\n\nconst clip = (s) => {\n  const c = redact(s);\n  return c.length <= MAX_CHARS ? c : (c.slice(0, MAX_CHARS) + '\\n...[TRUNCATED]');\n};\n\nconst toHex = (s) => Array.from(new TextEncoder().encode(s), b => b.toString(16).padStart(2, '0')).join('');\nconst latencyMs = job.started_at_ms ? Math.max(0, Date.now() - Number(job.started_at_ms)) : null;\nconst temp = job.target_agent === 'quantdev' ? 0.1 : 0.2;\n\nconst decisionRecord = [{\n  trace_id: job.trace_id || (`wf09_${job.job_id}_try${job.attempts || 1}`),\n  workflow_id: 'WF-09',\n  ref_id: String(job.strategy_id || job.job_id),\n  actor: String(job.target_agent),\n  defense_line: 'L1_RESEARCH',\n  evidence_tier: 'TIER_4_AGENT_REPORT',\n  model_provider: 'omlx-local',\n  model_id: String(resp.model || 'Qwen4-35B-A3B-4bit'),\n  temperature: temp,\n  latency_ms: latencyMs,\n  token_usage: (resp && typeof resp.usage === 'object' && resp.usage) ? resp.usage : {},\n  input_snapshot: {\n    job_id: job.job_id,\n    strategy_id: job.strategy_id,\n    stage: job.stage,\n    target_agent: job.target_agent,\n    attempts: job.attempts,\n    payload: job.payload\n  },\n  reasoning_text: clip(msg.reasoning_content || msg.reasoning || ''),\n  output_text: clip(reply),\n  verdict: {\n    status: 'done',\n    job_id: job.job_id,\n    stage: job.stage,\n    attempts: job.attempts\n  },\n  veto_flag: null,\n  hitl_required: false,\n  hitl_status: 'not_required'\n}];\n\nreturn [{\n  json: {\n    job_id: job.job_id,\n    result_hex: toHex(JSON.stringify({ reply, trace_id: decisionRecord[0].trace_id })),\n    decision_hex: toHex(JSON.stringify(decisionRecord))\n  }\n}];"
+      },
+      "id": "wf09-encode-done",
+      "name": "编码任务结果防逗号拆参",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1820, 180],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH upd AS (\n  UPDATE research_queue\n  SET status = 'done', result = convert_from(decode($2, 'hex'), 'UTF8')::jsonb, updated_at = now()\n  WHERE job_id = $1\n  RETURNING job_id\n),\nins_adl AS (\n  INSERT INTO agent_decision_log (\n    trace_id, workflow_id, ref_id, actor, defense_line, evidence_tier,\n    model_provider, model_id, temperature, latency_ms, token_usage,\n    input_snapshot, reasoning_text, output_text,\n    verdict, veto_flag, hitl_required, hitl_status\n  )\n  SELECT\n    x.trace_id, x.workflow_id, x.ref_id, x.actor, x.defense_line, x.evidence_tier,\n    coalesce(x.model_provider, 'unknown'), coalesce(x.model_id, 'unknown'),\n    x.temperature, x.latency_ms, coalesce(x.token_usage, '{}'::jsonb),\n    coalesce(x.input_snapshot, '{}'::jsonb), coalesce(x.reasoning_text, ''), coalesce(x.output_text, ''),\n    coalesce(x.verdict, '{}'::jsonb), x.veto_flag, coalesce(x.hitl_required, false), coalesce(x.hitl_status, 'not_required')\n  FROM jsonb_to_recordset(convert_from(decode($3, 'hex'), 'UTF8')::jsonb) AS x(\n    trace_id TEXT, workflow_id TEXT, ref_id TEXT, actor TEXT, defense_line TEXT, evidence_tier TEXT,\n    model_provider TEXT, model_id TEXT, temperature NUMERIC, latency_ms INT, token_usage JSONB,\n    input_snapshot JSONB, reasoning_text TEXT, output_text TEXT,\n    verdict JSONB, veto_flag BOOLEAN, hitl_required BOOLEAN, hitl_status TEXT\n  )\n  RETURNING id\n)\nSELECT (SELECT job_id FROM upd) AS job_id, (SELECT count(*) FROM ins_adl) AS adl_inserted;",
+        "options": {
+          "queryReplacement": "={{ $json.job_id }},={{ $json.result_hex }},={{ $json.decision_hex }}"
+        }
+      },
+      "id": "wf09-mark-done",
+      "name": "回写任务成功done",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2060, 180]
+    },
+    {
+      "parameters": {
+        "jsCode": "const job = $('抢占任务状态为running').first().json;\nconst errMsg = String($json.error?.message || $json.message || 'Mac agent call error').slice(0, 500);\nconst toHex = (s) => Array.from(new TextEncoder().encode(s), b => b.toString(16).padStart(2, '0')).join('');\nconst latencyMs = job.started_at_ms ? Math.max(0, Date.now() - Number(job.started_at_ms)) : null;\nconst nextStatus = Number(job.attempts || 0) >= 5 ? 'failed' : 'queued';\n\nconst decisionRecord = [{\n  trace_id: job.trace_id || (`wf09_${job.job_id}_try${job.attempts || 1}`),\n  workflow_id: 'WF-09',\n  ref_id: String(job.strategy_id || job.job_id),\n  actor: String(job.target_agent),\n  defense_line: 'L1_RESEARCH',\n  evidence_tier: 'TIER_3_SYSTEM_LOG',\n  model_provider: 'omlx-local',\n  model_id: 'Qwen4-35B-A3B-4bit',\n  temperature: job.target_agent === 'quantdev' ? 0.1 : 0.2,\n  latency_ms: latencyMs,\n  token_usage: {},\n  input_snapshot: {\n    job_id: job.job_id,\n    strategy_id: job.strategy_id,\n    stage: job.stage,\n    attempts: job.attempts,\n    payload: job.payload\n  },\n  reasoning_text: '',\n  output_text: '',\n  verdict: {\n    status: nextStatus,\n    error: errMsg,\n    job_id: job.job_id,\n    attempts: job.attempts\n  },\n  veto_flag: null,\n  hitl_required: false,\n  hitl_status: 'not_required'\n}];\n\nreturn [{\n  json: {\n    job_id: job.job_id,\n    error_hex: toHex(errMsg),\n    decision_hex: toHex(JSON.stringify(decisionRecord))\n  }\n}];"
+      },
+      "id": "wf09-encode-error",
+      "name": "编码失败审计记录",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1820, 420]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH upd AS (\n  UPDATE research_queue\n  SET status = CASE WHEN attempts >= 5 THEN 'failed' ELSE 'queued' END,\n      last_error = convert_from(decode($2, 'hex'), 'UTF8'),\n      updated_at = now()\n  WHERE job_id = $1\n  RETURNING job_id, status\n),\nins_adl AS (\n  INSERT INTO agent_decision_log (\n    trace_id, workflow_id, ref_id, actor, defense_line, evidence_tier,\n    model_provider, model_id, temperature, latency_ms, token_usage,\n    input_snapshot, reasoning_text, output_text,\n    verdict, veto_flag, hitl_required, hitl_status\n  )\n  SELECT\n    x.trace_id, x.workflow_id, x.ref_id, x.actor, x.defense_line, x.evidence_tier,\n    coalesce(x.model_provider, 'unknown'), coalesce(x.model_id, 'unknown'),\n    x.temperature, x.latency_ms, coalesce(x.token_usage, '{}'::jsonb),\n    coalesce(x.input_snapshot, '{}'::jsonb), coalesce(x.reasoning_text, ''), coalesce(x.output_text, ''),\n    coalesce(x.verdict, '{}'::jsonb), x.veto_flag, coalesce(x.hitl_required, false), coalesce(x.hitl_status, 'not_required')\n  FROM jsonb_to_recordset(convert_from(decode($3, 'hex'), 'UTF8')::jsonb) AS x(\n    trace_id TEXT, workflow_id TEXT, ref_id TEXT, actor TEXT, defense_line TEXT, evidence_tier TEXT,\n    model_provider TEXT, model_id TEXT, temperature NUMERIC, latency_ms INT, token_usage JSONB,\n    input_snapshot JSONB, reasoning_text TEXT, output_text TEXT,\n    verdict JSONB, veto_flag BOOLEAN, hitl_required BOOLEAN, hitl_status TEXT\n  )\n  RETURNING id\n)\nSELECT (SELECT job_id FROM upd) AS job_id, (SELECT status FROM upd) AS status, (SELECT count(*) FROM ins_adl) AS adl_inserted;",
+        "options": {
+          "queryReplacement": "={{ $json.job_id }},={{ $json.error_hex }},={{ $json.decision_hex }}"
+        }
+      },
+      "id": "wf09-mark-retry",
+      "name": "失败退回queued或failed",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2060, 420]
+    }
+  ],
+  "connections": {
+    "每2分钟轮询队列": {
+      "main": [[{"node": "拉取最早待办任务", "type": "main", "index": 0}]]
+    },
+    "拉取最早待办任务": {
+      "main": [[{"node": "是否有待办任务", "type": "main", "index": 0}]]
+    },
+    "是否有待办任务": {
+      "main": [[{"node": "探测Mac算力节点是否在线", "type": "main", "index": 0}]]
+    },
+    "探测Mac算力节点是否在线": {
+      "main": [[{"node": "抢占任务状态为running", "type": "main", "index": 0}], []]
+    },
+    "抢占任务状态为running": {
+      "main": [[{"node": "路由至对应Mac角色", "type": "main", "index": 0}]]
+    },
+    "路由至对应Mac角色": {
+      "main": [
+        [{"node": "调用Mac_researcher", "type": "main", "index": 0}],
+        [{"node": "调用Mac_constructor", "type": "main", "index": 0}],
+        [{"node": "调用Mac_quantdev", "type": "main", "index": 0}]
+      ]
+    },
+    "调用Mac_researcher": {
+      "main": [
+        [{"node": "编码任务结果防逗号拆参", "type": "main", "index": 0}],
+        [{"node": "编码失败审计记录", "type": "main", "index": 0}]
+      ]
+    },
+    "调用Mac_constructor": {
+      "main": [
+        [{"node": "编码任务结果防逗号拆参", "type": "main", "index": 0}],
+        [{"node": "编码失败审计记录", "type": "main", "index": 0}]
+      ]
+    },
+    "调用Mac_quantdev": {
+      "main": [
+        [{"node": "编码任务结果防逗号拆参", "type": "main", "index": 0}],
+        [{"node": "编码失败审计记录", "type": "main", "index": 0}]
+      ]
+    },
+    "编码任务结果防逗号拆参": {
+      "main": [
+        [{"node": "回写任务成功done", "type": "main", "index": 0}],
+        [{"node": "编码失败审计记录", "type": "main", "index": 0}]
+      ]
+    },
+    "编码失败审计记录": {
+      "main": [
+        [{"node": "失败退回queued或failed", "type": "main", "index": 0}]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Shanghai"
+  }
+}

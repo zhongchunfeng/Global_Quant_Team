@@ -1,0 +1,463 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>Quant Team 全栈指挥中心 — 今日情报与宏观资讯总览</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&amp;family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "primary": "#1D4ED8",
+            "primary-dark": "#0F4C81",
+            "secondary": "#059669",
+            "warning": "#D97706",
+            "error": "#DC2626",
+            "surface": "#F1F4F8",
+            "surface-card": "#FFFFFF",
+            "chrome": "#111317",
+            "chrome-elevated": "#1A1D24",
+            "chrome-border": "#272B33",
+            "hairline": "#D0D7E2",
+            "ink": "#0F172A",
+            "ink-secondary": "#475569",
+            "ink-muted": "#64748B"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "fontFamily": {
+            "body-lg": ["Inter", "IBM Plex Sans", "sans-serif"],
+            "label-sm": ["Inter", "IBM Plex Sans", "sans-serif"],
+            "title-md": ["Inter", "IBM Plex Sans", "sans-serif"],
+            "mono-sm": ["JetBrains Mono", "monospace"],
+            "headline-lg": ["Inter", "IBM Plex Sans", "sans-serif"],
+            "title-lg": ["Inter", "IBM Plex Sans", "sans-serif"],
+            "mono-md": ["JetBrains Mono", "monospace"],
+            "label-lg": ["Inter", "IBM Plex Sans", "sans-serif"],
+            "body-sm": ["Inter", "IBM Plex Sans", "sans-serif"],
+            "body-md": ["Inter", "IBM Plex Sans", "sans-serif"],
+            "headline-md": ["Inter", "IBM Plex Sans", "sans-serif"],
+            "headline-sm": ["Inter", "IBM Plex Sans", "sans-serif"]
+          },
+          "fontSize": {
+            "body-lg": ["15px", { "lineHeight": "22px", "fontWeight": "400" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.04em", "fontWeight": "600" }],
+            "title-md": ["14px", { "lineHeight": "20px", "fontWeight": "600" }],
+            "mono-sm": ["12px", { "lineHeight": "18px", "fontWeight": "400" }],
+            "headline-lg": ["28px", { "lineHeight": "36px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "title-lg": ["16px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "mono-md": ["13px", { "lineHeight": "20px", "fontWeight": "400" }],
+            "label-lg": ["12px", { "lineHeight": "16px", "letterSpacing": "0.02em", "fontWeight": "600" }],
+            "body-sm": ["13px", { "lineHeight": "18px", "fontWeight": "400" }],
+            "body-md": ["14px", { "lineHeight": "20px", "fontWeight": "400" }],
+            "headline-md": ["22px", { "lineHeight": "28px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "headline-sm": ["18px", { "lineHeight": "24px", "letterSpacing": "-0.015em", "fontWeight": "600" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    body {
+      font-family: 'Inter', 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+      font-feature-settings: "tnum" on, "lnum" on;
+    }
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+    }
+  </style>
+</head>
+<body class="bg-[#F1F4F8] text-[#0F172A] antialiased min-h-screen flex flex-col">
+<!-- 1. Top Command Bar -->
+<header class="bg-[#111317] border-b border-[#272B33] flex justify-between items-center w-full px-6 h-14 z-40 sticky top-0 shrink-0">
+<!-- Left: Brand icon & title + compact tag -->
+<div class="flex items-center gap-3 shrink-0">
+<div class="w-8 h-8 rounded-lg bg-[#1D4ED8] flex items-center justify-center text-white shrink-0">
+<span class="material-symbols-outlined text-[18px]">shield_lock</span>
+</div>
+<span class="font-title-lg text-title-lg text-[#F8FAFC] tracking-tight font-bold whitespace-nowrap">Quant Team 全栈指挥中心</span>
+<span class="font-mono-sm text-mono-sm bg-[#1A1D24] text-[#94A3B8] border border-[#272B33] px-2 py-0.5 rounded-lg whitespace-nowrap tabular-nums">NUC :8710</span>
+</div>
+<!-- Center: Four compact single-line telemetry pills -->
+<div class="hidden xl:flex items-center gap-2">
+<div class="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#1A1D24] border border-[#272B33] whitespace-nowrap">
+<span class="w-1.5 h-1.5 rounded-full bg-[#059669]"></span>
+<span class="font-label-lg text-label-lg text-[#CBD5E1]">Mac: 在线</span>
+</div>
+<div class="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#1A1D24] border border-[#272B33] whitespace-nowrap">
+<span class="w-1.5 h-1.5 rounded-full bg-[#059669]"></span>
+<span class="font-label-lg text-label-lg text-[#CBD5E1]">NUC: 正常</span>
+</div>
+<div class="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#1A1D24] border border-[#272B33] whitespace-nowrap">
+<span class="w-1.5 h-1.5 rounded-full bg-[#059669]"></span>
+<span class="font-mono-sm text-mono-sm text-[#CBD5E1] tabular-nums">HK MT5: 42ms</span>
+</div>
+<div class="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#059669]/15 border border-[#059669]/40 whitespace-nowrap">
+<span class="material-symbols-outlined text-[14px] text-[#34D399]">verified_user</span>
+<span class="font-mono-sm text-mono-sm text-[#34D399] font-semibold">A1链: VERIFIED</span>
+</div>
+</div>
+<!-- Right: External link button, refresh icon button, Human CIO badge -->
+<div class="flex items-center gap-2.5 shrink-0">
+<a class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1A1D24] border border-[#272B33] text-[#E2E8F0] font-label-lg text-label-lg hover:bg-[#22262F] transition-colors duration-150 whitespace-nowrap" href="#n8n">
+<span>打开 n8n 编排平台 ↗</span>
+</a>
+<button class="w-8 h-8 rounded-lg border border-[#272B33] bg-[#1A1D24] text-[#94A3B8] hover:bg-[#22262F] hover:text-white flex items-center justify-center transition-colors duration-150" id="top-refresh-btn" title="刷新系统状态" type="button">
+<span class="material-symbols-outlined text-[18px]">refresh</span>
+</button>
+<div class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1D4ED8]/20 border border-[#1D4ED8]/50 text-[#93C5FD] font-label-lg text-label-lg whitespace-nowrap">
+<span class="material-symbols-outlined text-[15px]" style="font-variation-settings: 'FILL' 1;">verified</span>
+<span>Human CIO · 已认证</span>
+</div>
+</div>
+</header>
+<!-- Main Workspace Shell -->
+<div class="flex flex-1 min-h-0">
+<!-- 2. Left Modular Navigation Sidebar -->
+<aside class="bg-[#111317] border-r border-[#272B33] flex flex-col justify-between w-60 shrink-0 py-5 px-3 hidden md:flex">
+<div class="space-y-6">
+<!-- Primary Navigation -->
+<div>
+<div class="px-3 mb-2 font-label-sm text-label-sm text-[#64748B] uppercase tracking-wider">系统功能模块</div>
+<nav class="space-y-1">
+<a class="flex items-center justify-between px-3 py-2 rounded-lg bg-[#1A1D24] text-white font-semibold border-l-2 border-[#1D4ED8] transition-colors duration-150" href="#">
+<div class="flex items-center gap-2.5 min-w-0">
+<span class="material-symbols-outlined text-[18px] text-[#60A5FA]" style="font-variation-settings: 'FILL' 1;">dashboard</span>
+<span class="font-body-sm text-body-sm truncate">总览与快捷控制台</span>
+</div>
+</a>
+<a class="flex items-center justify-between px-3 py-2 rounded-lg text-[#94A3B8] hover:bg-[#1A1D24] hover:text-[#F8FAFC] transition-colors duration-150" href="#">
+<div class="flex items-center gap-2.5 min-w-0">
+<span class="material-symbols-outlined text-[18px]">hub</span>
+<span class="font-body-sm text-body-sm truncate">Hermes 智能体矩阵 (10 席)</span>
+</div>
+</a>
+<a class="flex items-center justify-between px-3 py-2 rounded-lg text-[#94A3B8] hover:bg-[#1A1D24] hover:text-[#F8FAFC] transition-colors duration-150" href="#">
+<div class="flex items-center gap-2.5 min-w-0">
+<span class="material-symbols-outlined text-[18px]">account_tree</span>
+<span class="font-body-sm text-body-sm truncate">n8n 自动化编排拓扑 (WF-01~09)</span>
+</div>
+</a>
+<a class="flex items-center justify-between px-3 py-2 rounded-lg text-[#94A3B8] hover:bg-[#1A1D24] hover:text-[#F8FAFC] transition-colors duration-150" href="#">
+<div class="flex items-center gap-2.5 min-w-0">
+<span class="material-symbols-outlined text-[18px]">dns</span>
+<span class="font-body-sm text-body-sm truncate">基础设施巡检 (P0–P1)</span>
+</div>
+<span class="font-mono-sm text-mono-sm px-1.5 py-0.5 rounded bg-[#1A1D24] border border-[#272B33] text-[#CBD5E1] tabular-nums">2</span>
+</a>
+<a class="flex items-center justify-between px-3 py-2 rounded-lg text-[#94A3B8] hover:bg-[#1A1D24] hover:text-[#F8FAFC] transition-colors duration-150" href="#">
+<div class="flex items-center gap-2.5 min-w-0">
+<span class="material-symbols-outlined text-[18px]">candlestick_chart</span>
+<span class="font-body-sm text-body-sm truncate">行情与研究流水线 (P3)</span>
+</div>
+<span class="font-mono-sm text-mono-sm px-1.5 py-0.5 rounded bg-[#1A1D24] border border-[#272B33] text-[#CBD5E1] tabular-nums">3</span>
+</a>
+<a class="flex items-center justify-between px-3 py-2 rounded-lg text-[#94A3B8] hover:bg-[#1A1D24] hover:text-[#F8FAFC] transition-colors duration-150" href="#">
+<div class="flex items-center gap-2.5 min-w-0">
+<span class="material-symbols-outlined text-[18px]">policy</span>
+<span class="font-body-sm text-body-sm truncate">智能体审计</span>
+</div>
+<span class="font-mono-sm text-mono-sm px-1.5 py-0.5 rounded bg-[#D97706]/20 border border-[#D97706]/40 text-[#FBBF24] tabular-nums">3</span>
+</a>
+</nav>
+</div>
+<!-- Secondary Archive Section -->
+<div class="pt-4 border-t border-[#272B33]">
+<div class="px-3 mb-2 font-label-sm text-label-sm text-[#64748B]">最近底稿与执行归档</div>
+<div class="space-y-1">
+<a class="flex items-center gap-2 px-3 py-1.5 rounded-lg text-[#94A3B8] hover:bg-[#1A1D24] hover:text-[#F8FAFC] transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[15px] text-[#059669] shrink-0">description</span>
+<span class="font-mono-sm text-mono-sm truncate">AAIA_Audit_Report_20261209.md (PASS)</span>
+</a>
+<a class="flex items-center gap-2 px-3 py-1.5 rounded-lg text-[#94A3B8] hover:bg-[#1A1D24] hover:text-[#F8FAFC] transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[15px] text-[#60A5FA] shrink-0">verified</span>
+<span class="font-mono-sm text-mono-sm truncate">Decision_Dossier_xau_donchian.md (VERIFIED)</span>
+</a>
+<a class="flex items-center gap-2 px-3 py-1.5 rounded-lg text-[#94A3B8] hover:bg-[#1A1D24] hover:text-[#F8FAFC] transition-colors duration-150" href="#">
+<span class="material-symbols-outlined text-[15px] text-[#64748B] shrink-0">terminal</span>
+<span class="font-mono-sm text-mono-sm truncate">Canary_Traps_4of4_PASS.log</span>
+</a>
+</div>
+</div>
+</div>
+<!-- Subtle System Footer inside Sidebar -->
+<div class="px-3 pt-4 border-t border-[#272B33]">
+<div class="flex items-center justify-between text-[#64748B]">
+<span class="font-label-sm text-label-sm">V3 Executive</span>
+<span class="font-mono-sm text-mono-sm tabular-nums">1440px</span>
+</div>
+</div>
+</aside>
+<!-- 3. Right Main Content Area -->
+<main class="flex-1 min-w-0 bg-[#F1F4F8] p-6 lg:p-8">
+<div class="max-w-[1160px] mx-auto space-y-6">
+<!-- Header Strip -->
+<div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+<div>
+<h1 class="font-headline-md text-headline-md text-[#0F172A] tracking-tight">今日情报与宏观资讯总览</h1>
+<p class="font-body-sm text-body-sm text-[#475569] mt-1">2026-12-09 (CST) · 来自 macro / pm / 多智能体实时采集</p>
+</div>
+<div class="flex items-center gap-2.5 shrink-0">
+<div class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-[#D0D7E2] text-[#0F172A] font-mono-sm text-mono-sm tabular-nums">
+<span class="material-symbols-outlined text-[16px] text-[#475569]">calendar_today</span>
+<span>今日 2026-12-09</span>
+</div>
+<button class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#1D4ED8] text-white font-label-lg text-label-lg hover:bg-[#0F4C81] transition-colors duration-150" id="refresh-news-btn" type="button">
+<span class="material-symbols-outlined text-[16px]">sync</span>
+<span>刷新今日资讯</span>
+</button>
+</div>
+</div>
+<!-- Compact 4-Card Summary Bar -->
+<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+<!-- Card 1 -->
+<div class="bg-white border border-[#D0D7E2] rounded-xl p-4 flex flex-col justify-between">
+<div class="flex items-center justify-between">
+<span class="font-label-lg text-label-lg text-[#475569]">今日高危财经事件</span>
+<span class="material-symbols-outlined text-[18px] text-[#DC2626]">warning</span>
+</div>
+<div class="mt-2 font-headline-md text-headline-md text-[#0F172A] tabular-nums">2 条</div>
+<div class="mt-1 font-body-sm text-body-sm text-[#475569]">CPI / FOMC 禁交窗已同步</div>
+</div>
+<!-- Card 2 -->
+<div class="bg-white border border-[#D0D7E2] rounded-xl p-4 flex flex-col justify-between">
+<div class="flex items-center justify-between">
+<span class="font-label-lg text-label-lg text-[#475569]">账户净值与心跳</span>
+<span class="material-symbols-outlined text-[18px] text-[#059669]">account_balance_wallet</span>
+</div>
+<div class="mt-2 font-headline-md text-headline-md text-[#0F172A] tabular-nums">$99,981.89</div>
+<div class="mt-1 font-body-sm text-body-sm text-[#059669]">HK Bridge Normal · 100%</div>
+</div>
+<!-- Card 3 -->
+<div class="bg-white border border-[#D0D7E2] rounded-xl p-4 flex flex-col justify-between">
+<div class="flex items-center justify-between">
+<span class="font-label-lg text-label-lg text-[#475569]">今日智能体产出</span>
+<span class="material-symbols-outlined text-[18px] text-[#1D4ED8]">neurology</span>
+</div>
+<div class="mt-2 font-headline-md text-headline-md text-[#0F172A] tabular-nums">6 条决策/简报</div>
+<div class="mt-1 font-body-sm text-body-sm text-[#D97706]">待 CIO 终审 1 项</div>
+</div>
+<!-- Card 4 -->
+<div class="bg-white border border-[#D0D7E2] rounded-xl p-4 flex flex-col justify-between">
+<div class="flex items-center justify-between">
+<span class="font-label-lg text-label-lg text-[#475569]">系统与合规状态</span>
+<span class="material-symbols-outlined text-[18px] text-[#059669]">verified_user</span>
+</div>
+<div class="mt-2 font-headline-md text-headline-md text-[#0F172A]">全部正常</div>
+<div class="mt-1 font-body-sm text-body-sm text-[#475569]">10/10 智能体 · 哈希链完整</div>
+</div>
+</div>
+<!-- Primary Two-Column Intelligence Layout (65% Left / 35% Right) -->
+<div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+<!-- Left Primary Feed (~65% -> 8 cols) -->
+<div class="lg:col-span-8 space-y-6">
+<!-- Card 1: Macro Economic News & Blackout Windows -->
+<section class="bg-white border border-[#D0D7E2] rounded-xl overflow-hidden">
+<div class="px-6 py-4 border-b border-[#D0D7E2] flex items-center justify-between">
+<div class="flex items-center gap-2.5">
+<span class="material-symbols-outlined text-[20px] text-[#1D4ED8]">newspaper</span>
+<h2 class="font-title-lg text-title-lg text-[#0F172A]">今日宏观财经新闻与禁交易窗口（WF-02 · macro 采集）</h2>
+</div>
+<span class="font-mono-sm text-mono-sm text-[#64748B] tabular-nums">3 项重点</span>
+</div>
+<div class="divide-y divide-[#D0D7E2]">
+<!-- Event 1 -->
+<article class="p-6 hover:bg-[#F8FAFC] transition-colors duration-150">
+<div class="flex flex-wrap items-center justify-between gap-2 mb-2">
+<div class="flex items-center gap-2.5">
+<span class="inline-flex items-center px-2 py-0.5 rounded bg-[#FEF2F2] text-[#DC2626] border border-[#FECACA] font-label-sm text-label-sm">HIGH 高危</span>
+<h3 class="font-title-md text-title-md text-[#0F172A]">美国 11 月 CPI 消费者物价指数公布</h3>
+</div>
+<span class="font-mono-sm text-mono-sm text-[#DC2626] bg-[#FEF2F2] border border-[#FECACA] px-2.5 py-0.5 rounded tabular-nums">禁交窗 21:15 – 22:00 CST</span>
+</div>
+<p class="font-body-md text-body-md text-[#475569] leading-relaxed mb-3">
+                    通胀预期偏粘性，黄金与纳指短线波动率预计放大，已自动写入 <code class="font-mono-sm text-mono-sm bg-[#F1F4F8] border border-[#D0D7E2] px-1.5 py-0.5 rounded text-[#0F172A]">blackout_events</code> 禁交保护。
+                  </p>
+<div class="flex items-center gap-2">
+<span class="font-mono-sm text-mono-sm px-2 py-0.5 rounded bg-[#F1F4F8] border border-[#D0D7E2] text-[#334155]">XAUUSD-ECN</span>
+<span class="font-mono-sm text-mono-sm px-2 py-0.5 rounded bg-[#F1F4F8] border border-[#D0D7E2] text-[#334155]">NAS100.</span>
+</div>
+</article>
+<!-- Event 2 -->
+<article class="p-6 hover:bg-[#F8FAFC] transition-colors duration-150">
+<div class="flex flex-wrap items-center justify-between gap-2 mb-2">
+<div class="flex items-center gap-2.5">
+<span class="inline-flex items-center px-2 py-0.5 rounded bg-[#FEF2F2] text-[#DC2626] border border-[#FECACA] font-label-sm text-label-sm">HIGH 高危</span>
+<h3 class="font-title-md text-title-md text-[#0F172A]">美联储 FOMC 利率决议与鲍威尔新闻发布会</h3>
+</div>
+<span class="font-mono-sm text-mono-sm text-[#DC2626] bg-[#FEF2F2] border border-[#FECACA] px-2.5 py-0.5 rounded tabular-nums">禁交窗 02:45 – 04:00 CST</span>
+</div>
+<p class="font-body-md text-body-md text-[#475569] leading-relaxed mb-3">
+                    重点关注点阵图降息路径指引，高滑点与跳空风险极高。
+                  </p>
+<div class="flex items-center gap-2">
+<span class="font-mono-sm text-mono-sm px-2 py-0.5 rounded bg-[#F1F4F8] border border-[#D0D7E2] text-[#334155]">XAUUSD-ECN</span>
+<span class="font-mono-sm text-mono-sm px-2 py-0.5 rounded bg-[#F1F4F8] border border-[#D0D7E2] text-[#334155]">NAS100.</span>
+</div>
+</article>
+<!-- Event 3 -->
+<article class="p-6 hover:bg-[#F8FAFC] transition-colors duration-150">
+<div class="flex flex-wrap items-center justify-between gap-2 mb-2">
+<div class="flex items-center gap-2.5">
+<span class="inline-flex items-center px-2 py-0.5 rounded bg-[#FFFBEB] text-[#D97706] border border-[#FDE68A] font-label-sm text-label-sm">MEDIUM 中危</span>
+<h3 class="font-title-md text-title-md text-[#0F172A]">美国初请失业金人数与现货黄金点差观察</h3>
+</div>
+<span class="font-mono-sm text-mono-sm text-[#475569] bg-[#F1F4F8] px-2.5 py-0.5 rounded border border-[#D0D7E2] tabular-nums">21:30 CST</span>
+</div>
+<p class="font-body-md text-body-md text-[#475569] leading-relaxed mb-3">
+                    劳动力市场温和降温，关注伦敦金与美盘交接时段流动性变化。
+                  </p>
+<div class="flex items-center gap-2">
+<span class="font-mono-sm text-mono-sm px-2 py-0.5 rounded bg-[#F1F4F8] border border-[#D0D7E2] text-[#334155]">XAUUSD-ECN</span>
+</div>
+</article>
+</div>
+</section>
+<!-- Card 2: Agent Activity & Research Intelligence Stream -->
+<section class="bg-white border border-[#D0D7E2] rounded-xl overflow-hidden">
+<div class="px-6 py-4 border-b border-[#D0D7E2] flex items-center justify-between">
+<div class="flex items-center gap-2.5">
+<span class="material-symbols-outlined text-[20px] text-[#1D4ED8]">forum</span>
+<h2 class="font-title-lg text-title-lg text-[#0F172A]">今日智能体最新动态与研究情报流（Research / IC / Audit）</h2>
+</div>
+<span class="font-mono-sm text-mono-sm text-[#64748B]">实时同步</span>
+</div>
+<div class="divide-y divide-[#D0D7E2]">
+<!-- Entry 1 -->
+<div class="px-6 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-[#F8FAFC] transition-colors duration-150">
+<div class="flex items-start sm:items-center gap-3 min-w-0">
+<span class="font-mono-sm text-mono-sm text-[#64748B] tabular-nums shrink-0">12:04</span>
+<span class="font-mono-sm text-mono-sm px-2 py-0.5 rounded bg-[#FEF2F2] text-[#DC2626] border border-[#FECACA] shrink-0">risk</span>
+<p class="font-body-md text-body-md text-[#0F172A] truncate">
+                      针对 <code class="font-mono-sm text-mono-sm bg-[#F1F4F8] border border-[#D0D7E2] px-1.5 py-0.5 rounded">xau_donchian_1796721404</code> 提出尾部回撤风险提示
+                    </p>
+</div>
+<a class="font-label-lg text-label-lg text-[#1D4ED8] hover:text-[#0F4C81] hover:underline shrink-0 whitespace-nowrap" href="#">在智能体审计中溯源 →</a>
+</div>
+<!-- Entry 2 -->
+<div class="px-6 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-[#F8FAFC] transition-colors duration-150">
+<div class="flex items-start sm:items-center gap-3 min-w-0">
+<span class="font-mono-sm text-mono-sm text-[#64748B] tabular-nums shrink-0">09:15</span>
+<span class="font-mono-sm text-mono-sm px-2 py-0.5 rounded bg-[#EFF6FF] text-[#1D4ED8] border border-[#BFDBFE] shrink-0">researcher</span>
+<p class="font-body-md text-body-md text-[#0F172A] truncate">
+                      提交黄金波动率收缩过滤思路
+                    </p>
+</div>
+<a class="font-label-lg text-label-lg text-[#1D4ED8] hover:text-[#0F4C81] hover:underline shrink-0 whitespace-nowrap" href="#">在智能体审计中溯源 →</a>
+</div>
+<!-- Entry 3 -->
+<div class="px-6 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-[#F8FAFC] transition-colors duration-150">
+<div class="flex items-start sm:items-center gap-3 min-w-0">
+<span class="font-mono-sm text-mono-sm text-[#64748B] tabular-nums shrink-0">07:30</span>
+<span class="font-mono-sm text-mono-sm px-2 py-0.5 rounded bg-[#ECFDF5] text-[#059669] border border-[#A7F3D0] shrink-0">macro</span>
+<p class="font-body-md text-body-md text-[#0F172A] truncate">
+                      完成未来 24h 禁交日历入库
+                    </p>
+</div>
+<a class="font-label-lg text-label-lg text-[#1D4ED8] hover:text-[#0F4C81] hover:underline shrink-0 whitespace-nowrap" href="#">在智能体审计中溯源 →</a>
+</div>
+</div>
+</section>
+</div>
+<!-- Right Side Panel (~35% -> 4 cols) -->
+<div class="lg:col-span-4 space-y-6">
+<!-- Card A: PM Daily Operations Briefing -->
+<section class="bg-white border border-[#D0D7E2] rounded-xl p-6">
+<div class="flex items-start justify-between gap-2 mb-4">
+<div>
+<h2 class="font-title-lg text-title-lg text-[#0F172A]">今日 PM 每日运营日结简报</h2>
+<p class="font-mono-sm text-mono-sm text-[#64748B] mt-0.5 tabular-nums">WF-04 · 05:30 自动生成</p>
+</div>
+<span class="material-symbols-outlined text-[20px] text-[#059669] shrink-0">task_alt</span>
+</div>
+<ul class="space-y-3.5 font-body-sm text-body-sm text-[#475569]">
+<li class="flex items-start gap-2.5">
+<span class="w-1.5 h-1.5 rounded-full bg-[#1D4ED8] mt-1.5 shrink-0"></span>
+<span><strong class="text-[#0F172A] font-semibold">账户净值与 24h 盈亏：</strong>当前净值 <span class="font-mono-sm text-[#0F172A] tabular-nums">$99,981.89</span>，24h 浮动盈亏 <span class="font-mono-sm text-[#059669] tabular-nums">+$142.30 (+0.14%)</span>，保证金占用率低于 4.2%。</span>
+</li>
+<li class="flex items-start gap-2.5">
+<span class="w-1.5 h-1.5 rounded-full bg-[#059669] mt-1.5 shrink-0"></span>
+<span><strong class="text-[#0F172A] font-semibold">HK 桥接心跳可用率：</strong>过去 24 小时 MT5 桥接心跳可用率 <span class="font-mono-sm text-[#0F172A] tabular-nums">100.0%</span>，平均往返延迟 <span class="font-mono-sm text-[#0F172A] tabular-nums">42ms</span>。</span>
+</li>
+<li class="flex items-start gap-2.5">
+<span class="w-1.5 h-1.5 rounded-full bg-[#1D4ED8] mt-1.5 shrink-0"></span>
+<span><strong class="text-[#0F172A] font-semibold">K 线入库覆盖：</strong>全品种 M1/M15/H1 历史与实时 K 线累计入库 <span class="font-mono-sm text-[#0F172A] tabular-nums">30,170</span> 根，无缺口告警。</span>
+</li>
+<li class="flex items-start gap-2.5">
+<span class="w-1.5 h-1.5 rounded-full bg-[#059669] mt-1.5 shrink-0"></span>
+<span><strong class="text-[#0F172A] font-semibold">合规与冻结状态：</strong>当前无异常冻结提醒，G4 门控处于正常待命状态。</span>
+</li>
+</ul>
+<div class="mt-5 pt-4 border-t border-[#D0D7E2] flex items-center justify-between">
+<span class="font-label-sm text-label-sm text-[#64748B]">Trace ID</span>
+<span class="font-mono-sm text-mono-sm bg-[#F1F4F8] text-[#334155] px-2 py-0.5 rounded border border-[#D0D7E2] tabular-nums">wf04-20261209-0530-a1</span>
+</div>
+</section>
+<!-- Card B: Quick Module Shortcuts -->
+<section class="bg-white border border-[#D0D7E2] rounded-xl overflow-hidden">
+<div class="px-6 py-4 border-b border-[#D0D7E2]">
+<h2 class="font-title-lg text-title-lg text-[#0F172A]">模块快捷入口</h2>
+</div>
+<div class="divide-y divide-[#D0D7E2]">
+<a class="flex items-center justify-between px-6 py-3.5 text-[#0F172A] hover:bg-[#F8FAFC] transition-colors duration-150 group" href="#">
+<span class="font-body-md text-body-md group-hover:text-[#1D4ED8] transition-colors">进入 Hermes 10 席状态监控</span>
+<span class="font-body-md text-body-md text-[#64748B] group-hover:text-[#1D4ED8]">→</span>
+</a>
+<a class="flex items-center justify-between px-6 py-3.5 text-[#0F172A] hover:bg-[#F8FAFC] transition-colors duration-150 group" href="#">
+<span class="font-body-md text-body-md group-hover:text-[#1D4ED8] transition-colors">查看 n8n 编排流程图</span>
+<span class="font-body-md text-body-md text-[#64748B] group-hover:text-[#1D4ED8]">→</span>
+</a>
+<a class="flex items-center justify-between px-6 py-3.5 text-[#0F172A] hover:bg-[#F8FAFC] transition-colors duration-150 group" href="#">
+<span class="font-body-md text-body-md group-hover:text-[#1D4ED8] transition-colors">运行行情回补与门禁压测</span>
+<span class="font-body-md text-body-md text-[#64748B] group-hover:text-[#1D4ED8]">→</span>
+</a>
+<a class="flex items-center justify-between px-6 py-3.5 text-[#0F172A] hover:bg-[#F8FAFC] transition-colors duration-150 group" href="#">
+<span class="font-body-md text-body-md group-hover:text-[#1D4ED8] transition-colors">打开智能体审计与 CIO 签字</span>
+<span class="font-body-md text-body-md text-[#64748B] group-hover:text-[#1D4ED8]">→</span>
+</a>
+</div>
+</section>
+</div>
+</div>
+</div>
+</main>
+</div>
+<!-- 4. Footer -->
+<footer class="bg-white border-t border-[#D0D7E2] w-full px-6 py-3 shrink-0">
+<div class="max-w-[1440px] mx-auto flex items-center justify-between">
+<p class="font-label-sm text-label-sm text-[#475569]">仅限 Tailscale 内网访问 · 零 docker.sock 挂载 · quant_app 最小特权隔离</p>
+<span class="font-mono-sm text-mono-sm text-[#64748B] hidden sm:inline">AAIA Compliance Console V3</span>
+</div>
+</footer>
+<script>
+    // Subtle refresh micro-interaction
+    const refreshBtns = [
+      document.getElementById('top-refresh-btn'),
+      document.getElementById('refresh-news-btn')
+    ];
+    refreshBtns.forEach(btn => {
+      if (!btn) return;
+      btn.addEventListener('click', () => {
+        const icon = btn.querySelector('.material-symbols-outlined');
+        if (icon) {
+          icon.classList.add('animate-spin');
+          setTimeout(() => icon.classList.remove('animate-spin'), 600);
+        }
+      });
+    });
+  </script>
+</body></html>

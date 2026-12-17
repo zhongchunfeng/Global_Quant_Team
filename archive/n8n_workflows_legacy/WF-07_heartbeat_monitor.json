@@ -1,0 +1,162 @@
+{
+  "name": "WF-07_心跳监控与账户快照落库",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 1
+            }
+          ]
+        }
+      },
+      "id": "wf07-schedule",
+      "name": "每1分钟触发",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [200, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.docker.internal:8701/heartbeat",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ nuc_ts: Math.floor(Date.now() / 1000), note: \"n8n-wf07\" }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "wf07-heartbeat-req",
+      "name": "请求NUC签名中继心跳",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [440, 300],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO account_snapshot (ts, equity, margin_level, positions, bridge_state)\nVALUES (to_timestamp($1), $2, $3, $4::jsonb, $5)\nON CONFLICT (ts) DO NOTHING;",
+        "options": {
+          "queryReplacement": "={{ $json.ts }},={{ $json.equity }},={{ $json.margin_level }},={{ JSON.stringify($json.positions_by_magic || {}) }},={{ $json.bridge_state }}"
+        }
+      },
+      "id": "wf07-pg-insert",
+      "name": "写入account_snapshot",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [700, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "const err = $input.first().json;\nreturn [{ json: { is_net_error: true, err_msg: err.error?.message || JSON.stringify(err) } }];"
+      },
+      "id": "wf07-wrap-net-err",
+      "name": "标记网络或中继故障",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [700, 420]
+    },
+    {
+      "parameters": {
+        "jsCode": "const staticData = $getWorkflowStaticData('global');\nconst now = Date.now();\nconst COOLDOWN_MS = 30 * 60 * 1000; // 30分钟防刷屏冷却\nconst input = $input.first().json;\n\nlet key = '';\nlet text = '';\n\nif (input.is_net_error) {\n  key = 'net_error';\n  text = '🚨 [WF-07 心跳请求失败] NUC 无法连通签名中继或 HK 执行桥\\n错误详情: ' + input.err_msg + '\\n(同故障每 30 分钟最多提醒 1 次)';\n} else {\n  const hb = $('请求NUC签名中继心跳').first().json;\n  if (hb.bridge_state === 'Normal' && hb.terminal_connected === true) {\n    if (staticData.lastAlertKey) {\n      const prev = staticData.lastAlertKey;\n      staticData.lastAlertKey = '';\n      staticData.lastAlertTs = 0;\n      return [{ json: { text: `✅ [WF-07 恢复正常] HK 执行桥已从 (${prev}) 恢复为 Normal\\nequity: ${hb.equity}` } }];\n    }\n    return [];\n  }\n  key = `state:${hb.bridge_state}:${hb.terminal_connected}`;\n  text = `⚠️ [WF-07 监控告警] HK 执行桥状态异常\\nbridge_state: ${hb.bridge_state}\\nterminal_connected: ${hb.terminal_connected}\\nequity: ${hb.equity}\\n(同状态每 30 分钟最多提醒 1 次)`;\n}\n\nconst lastKey = staticData.lastAlertKey || '';\nconst lastTs = staticData.lastAlertTs || 0;\nif (key !== lastKey || (now - lastTs) >= COOLDOWN_MS) {\n  staticData.lastAlertKey = key;\n  staticData.lastAlertTs = now;\n  return [{ json: { text } }];\n}\nreturn [];"
+      },
+      "id": "wf07-cooldown-filter",
+      "name": "30分钟告警冷却与恢复判定",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [980, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://open.feishu.cn/open-apis/bot/v2/hook/REPLACE_WITH_YOUR_FEISHU_WEBHOOK",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ msg_type: \"text\", content: { text: $json.text } }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "wf07-feishu-notify",
+      "name": "推送飞书告警与恢复通知",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1240, 300]
+    }
+  ],
+  "connections": {
+    "每1分钟触发": {
+      "main": [
+        [
+          {
+            "node": "请求NUC签名中继心跳",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "请求NUC签名中继心跳": {
+      "main": [
+        [
+          {
+            "node": "写入account_snapshot",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "标记网络或中继故障",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "写入account_snapshot": {
+      "main": [
+        [
+          {
+            "node": "30分钟告警冷却与恢复判定",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "标记网络或中继故障": {
+      "main": [
+        [
+          {
+            "node": "30分钟告警冷却与恢复判定",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "30分钟告警冷却与恢复判定": {
+      "main": [
+        [
+          {
+            "node": "推送飞书告警与恢复通知",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Shanghai"
+  }
+}

@@ -1,0 +1,102 @@
+{
+  "name": "WF-04_pm每日运营日结",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "30 5 * * 2-6"
+            }
+          ]
+        }
+      },
+      "id": "wf04-schedule",
+      "name": "周二至周六0530触发",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [180, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH snap AS (\n  SELECT\n    count(*) AS heartbeat_count,\n    count(*) FILTER (WHERE bridge_state = 'Normal') AS normal_count,\n    count(*) FILTER (WHERE bridge_state = 'Degraded') AS degraded_count,\n    count(*) FILTER (WHERE bridge_state = 'Frozen') AS frozen_count,\n    (ARRAY_AGG(equity ORDER BY ts DESC))[1] AS latest_equity,\n    (ARRAY_AGG(equity ORDER BY ts ASC))[1] AS start_equity,\n    max(ts) AS latest_ts\n  FROM account_snapshot\n  WHERE ts >= now() - interval '24 hours'\n),\nbars AS (\n  SELECT json_agg(row_to_json(t)) AS bars_summary FROM (\n    SELECT symbol, timeframe, count(*) AS total_bars, max(bar_time) AS latest_bar\n    FROM market_bars\n    GROUP BY symbol, timeframe\n    ORDER BY symbol, timeframe\n  ) t\n),\nevents AS (\n  SELECT coalesce(json_agg(row_to_json(e)), '[]'::json) AS blackout_list FROM (\n    SELECT symbol, event_name, impact, start_ts, end_ts\n    FROM blackout_events\n    WHERE end_ts >= now() - interval '24 hours'\n    ORDER BY start_ts ASC\n  ) e\n)\nSELECT row_to_json(snap) AS snapshot_24h, bars.bars_summary, events.blackout_list\nFROM snap, bars, events;"
+      },
+      "id": "wf04-pg-agg",
+      "name": "聚合24h运营指标",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [420, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.docker.internal:8645/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: \"pm\", temperature: 0.2, messages: [ { role: \"user\", content: \"请根据以下过去24小时 quant_ops 数据库聚合快照，输出一份简洁、事实导向的《P2 每日运营日结简报》（简体中文，不超过300字）：包含 1) 账户净值与变化；2) 心跳可用率（Normal/Degraded/Frozen次数）；3) K线入库覆盖情况；4) 宏观禁交易事件摘要；5) 异常提醒。严禁编造未提供的数字。数据：\" + JSON.stringify($json) } ] }) }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "id": "wf04-call-pm",
+      "name": "调用pm生成运营日报",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [680, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO audit_log (actor, action, detail)\nVALUES ('pm', 'WF-04_DAILY_REPORT', $1::jsonb);",
+        "options": {
+          "queryReplacement": "={{ JSON.stringify({ report: $json.choices?.[0]?.message?.content || '' }) }}"
+        }
+      },
+      "id": "wf04-audit",
+      "name": "写入audit_log",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [940, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://open.feishu.cn/open-apis/bot/v2/hook/REPLACE_WITH_YOUR_FEISHU_WEBHOOK",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ msg_type: \"text\", content: { text: \"📊 [WF-04 每日运营日结]\\n\" + ($('调用pm生成运营日报').item.json.choices?.[0]?.message?.content || \"生成失败\") } }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "wf04-feishu",
+      "name": "推送飞书日报",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1180, 300]
+    }
+  ],
+  "connections": {
+    "周二至周六0530触发": {
+      "main": [[{ "node": "聚合24h运营指标", "type": "main", "index": 0 }]]
+    },
+    "聚合24h运营指标": {
+      "main": [[{ "node": "调用pm生成运营日报", "type": "main", "index": 0 }]]
+    },
+    "调用pm生成运营日报": {
+      "main": [[{ "node": "写入audit_log", "type": "main", "index": 0 }]]
+    },
+    "写入audit_log": {
+      "main": [[{ "node": "推送飞书日报", "type": "main", "index": 0 }]]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Shanghai"
+  }
+}

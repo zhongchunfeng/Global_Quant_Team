@@ -1,0 +1,255 @@
+{
+  "name": "WF-05_G0至G4策略状态机门禁",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "wf05/advance",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "wf05-webhook",
+      "name": "接收关口推进Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [160, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT strategy_id, stage, symbols, version FROM strategy WHERE strategy_id = $1;",
+        "options": {
+          "queryReplacement": "={{ $json.body.strategy_id }}"
+        }
+      },
+      "id": "wf05-fetch-strategy",
+      "name": "查询策略当前状态",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [380, 300],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "const req = $('接收关口推进Webhook').first().json.body;\nconst rows = $input.all().filter(i => i.json && i.json.strategy_id);\nconst currentStage = rows.length > 0 ? rows[0].json.stage : null;\nconst target = req.target_stage;\n\nconst allowedTransitions = {\n  'null': ['G0'],\n  'G0': ['G1'],\n  'G1': ['G2'],\n  'G2': ['G3'],\n  'G3': ['G4', 'G2'],\n  'G4': ['G2', 'G5']\n};\nconst key = currentStage === null ? 'null' : currentStage;\nconst allowed = allowedTransitions[key] || [];\n\nif (!req.strategy_id || !req.symbol || !allowed.includes(target)) {\n  return [{\n    json: {\n      valid_transition: false,\n      reason: `禁止跳关或非法状态流转: ${currentStage || 'NEW'} -> ${target}`,\n      req\n    }\n  }];\n}\nreturn [{\n  json: {\n    valid_transition: true,\n    is_new: currentStage === null,\n    current_stage: currentStage,\n    target_stage: target,\n    req\n  }\n}];"
+      },
+      "id": "wf05-check-fsm",
+      "name": "严格校验状态跃迁",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [600, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "typeValidation": "strict" },
+          "conditions": [
+            {
+              "id": "valid-fsm",
+              "leftValue": "={{ $json.valid_transition }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "equals" }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "wf05-if-valid",
+      "name": "状态流转是否合法",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [820, 300]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": { "caseSensitive": true, "typeValidation": "strict" },
+                "conditions": [{ "leftValue": "={{ $json.target_stage }}", "rightValue": "G2", "operator": { "type": "string", "operation": "equals" } }],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "G2_IS"
+            },
+            {
+              "conditions": {
+                "options": { "caseSensitive": true, "typeValidation": "strict" },
+                "conditions": [{ "leftValue": "={{ $json.target_stage }}", "rightValue": "G3", "operator": { "type": "string", "operation": "equals" } }],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "G3_OOS"
+            }
+          ]
+        },
+        "options": { "fallbackOutput": "extra" }
+      },
+      "id": "wf05-route-stage",
+      "name": "按目标关口分发验证",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [1060, 200]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.docker.internal:8702/evaluate/is",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ symbol: $json.req.symbol, timeframe: $json.req.timeframe || 'H4', strategy_source: $json.req.strategy_source, gitea_path: $json.req.gitea_path, git_commit: $json.req.git_commit, params: $json.req.params || {} }) }}",
+        "options": { "timeout": 90000 }
+      },
+      "id": "wf05-eval-is",
+      "name": "G2运行IS确定性沙箱回测",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1320, 80]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.docker.internal:8702/evaluate/oos",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ strategy_id: $json.req.strategy_id, git_commit: $json.req.git_commit || 'manual', symbol: $json.req.symbol, timeframe: $json.req.timeframe || 'H4', strategy_source: $json.req.strategy_source, gitea_path: $json.req.gitea_path, params: $json.req.params || {} }) }}",
+        "options": { "timeout": 120000 }
+      },
+      "id": "wf05-eval-oos",
+      "name": "G3运行OOS盲测与防作弊门禁",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1320, 220]
+    },
+    {
+      "parameters": {
+        "jsCode": "const fsm = $('严格校验状态跃迁').first().json;\nconst req = fsm.req;\nconst res = $input.first().json;\nconst toHex = (s) => Array.from(new TextEncoder().encode(s), b => b.toString(16).padStart(2, '0')).join('');\n\nlet gatePassed = true;\nlet gateReasons = [];\nlet artifactKind = `stage_${fsm.target_stage}`;\n\nif (res.error) {\n  gatePassed = false;\n  gateReasons = [res.error.message || JSON.stringify(res.error)];\n} else if (fsm.target_stage === 'G2') {\n  artifactKind = 'is_backtest';\n  if (!res.audit_passed) {\n    gatePassed = false;\n    gateReasons = res.violations || ['AST 静态审计未通过'];\n  } else if (!res.metrics?.min_trades_met || res.metrics.sharpe_annual <= 0) {\n    gatePassed = false;\n    gateReasons = [`IS 未达标: trades=${res.metrics?.trades_count}, sharpe=${res.metrics?.sharpe_annual}`];\n  }\n} else if (fsm.target_stage === 'G3') {\n  artifactKind = 'oos_backtest';\n  if (!res.passed) {\n    gatePassed = false;\n    gateReasons = res.gate_reasons || ['OOS 盲测未达标'];\n  }\n}\n\nreturn [{\n  json: {\n    gate_passed: gatePassed,\n    gate_reasons: gateReasons,\n    strategy_id: req.strategy_id,\n    symbol: req.symbol,\n    target_stage: fsm.target_stage,\n    git_commit: req.git_commit || 'init',\n    author: req.author || 'quantdev',\n    artifact_kind: artifactKind,\n    payload: res,\n    payload_hex: toHex(JSON.stringify(res)),\n    blocked_detail_hex: toHex(JSON.stringify({ target_stage: fsm.target_stage, reasons: gateReasons }))\n  }\n}];"
+      },
+      "id": "wf05-eval-decision",
+      "name": "汇总关口准入判定",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1580, 200]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "typeValidation": "strict" },
+          "conditions": [
+            {
+              "id": "gate-ok",
+              "leftValue": "={{ $json.gate_passed }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "equals" }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "wf05-if-gate-ok",
+      "name": "门禁是否通过",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1820, 200]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO strategy (strategy_id, symbols, stage, updated_at)\nVALUES ($1, ARRAY[$2], $3, now())\nON CONFLICT (strategy_id) DO UPDATE SET stage = EXCLUDED.stage, updated_at = now();\n\nINSERT INTO gate_artifact (strategy_id, stage, kind, git_commit, author, payload)\nVALUES ($1, $3, $4, $5, $6, convert_from(decode($7, 'hex'), 'UTF8')::jsonb)\nON CONFLICT (strategy_id, stage, kind) DO UPDATE SET git_commit = EXCLUDED.git_commit, payload = EXCLUDED.payload, created_at = now();\n\nINSERT INTO audit_log (actor, action, strategy_id, detail)\nVALUES ($6, 'GATE_ADVANCED', $1, jsonb_build_object('stage', $3, 'commit', $5, 'kind', $4));",
+        "options": {
+          "queryReplacement": "={{ $json.strategy_id }},={{ $json.symbol }},={{ $json.target_stage }},={{ $json.artifact_kind }},={{ $json.git_commit }},={{ $json.author }},={{ $json.payload_hex }}"
+        }
+      },
+      "id": "wf05-commit-db",
+      "name": "推进strategy并写审计",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2080, 120]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO audit_log (actor, action, strategy_id, detail)\nVALUES ($2, 'GATE_BLOCKED', $1, convert_from(decode($3, 'hex'), 'UTF8')::jsonb);",
+        "options": {
+          "queryReplacement": "={{ $json.strategy_id }},={{ $json.author }},={{ $json.blocked_detail_hex }}"
+        }
+      },
+      "id": "wf05-log-blocked",
+      "name": "记录拦截审计GATE_BLOCKED",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2080, 320]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: true, strategy_id: $('汇总关口准入判定').first().json.strategy_id, new_stage: $('汇总关口准入判定').first().json.target_stage, artifact: $('汇总关口准入判定').first().json.payload }) }}"
+      },
+      "id": "wf05-resp-ok",
+      "name": "返回晋级成功",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [2320, 120]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: false, blocked: true, reasons: $('汇总关口准入判定').first().json.gate_reasons }) }}",
+        "options": { "responseCode": 422 }
+      },
+      "id": "wf05-resp-blocked",
+      "name": "返回门禁拦截",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [2320, 320]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: false, blocked: true, reasons: [$json.reason] }) }}",
+        "options": { "responseCode": 409 }
+      },
+      "id": "wf05-resp-fsm-err",
+      "name": "返回跳关拒绝",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1060, 420]
+    }
+  ],
+  "connections": {
+    "接收关口推进Webhook": { "main": [[{"node": "查询策略当前状态", "type": "main", "index": 0}]] },
+    "查询策略当前状态": { "main": [[{"node": "严格校验状态跃迁", "type": "main", "index": 0}]] },
+    "严格校验状态跃迁": { "main": [[{"node": "状态流转是否合法", "type": "main", "index": 0}]] },
+    "状态流转是否合法": {
+      "main": [
+        [{"node": "按目标关口分发验证", "type": "main", "index": 0}],
+        [{"node": "返回跳关拒绝", "type": "main", "index": 0}]
+      ]
+    },
+    "按目标关口分发验证": {
+      "main": [
+        [{"node": "G2运行IS确定性沙箱回测", "type": "main", "index": 0}],
+        [{"node": "G3运行OOS盲测与防作弊门禁", "type": "main", "index": 0}],
+        [{"node": "汇总关口准入判定", "type": "main", "index": 0}]
+      ]
+    },
+    "G2运行IS确定性沙箱回测": { "main": [[{"node": "汇总关口准入判定", "type": "main", "index": 0}]] },
+    "G3运行OOS盲测与防作弊门禁": { "main": [[{"node": "汇总关口准入判定", "type": "main", "index": 0}]] },
+    "汇总关口准入判定": { "main": [[{"node": "门禁是否通过", "type": "main", "index": 0}]] },
+    "门禁是否通过": {
+      "main": [
+        [{"node": "推进strategy并写审计", "type": "main", "index": 0}],
+        [{"node": "记录拦截审计GATE_BLOCKED", "type": "main", "index": 0}]
+      ]
+    },
+    "推进strategy并写审计": { "main": [[{"node": "返回晋级成功", "type": "main", "index": 0}]] },
+    "记录拦截审计GATE_BLOCKED": { "main": [[{"node": "返回门禁拦截", "type": "main", "index": 0}]] }
+  },
+  "active": false,
+  "settings": { "executionOrder": "v1", "timezone": "Asia/Shanghai" }
+}

@@ -1,0 +1,165 @@
+{
+  "name": "WF-02_macro宏观禁交易事件表",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "30 7 * * *"
+            }
+          ]
+        }
+      },
+      "id": "wf02-schedule",
+      "name": "每日0730触发",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [180, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.docker.internal:8648/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: \"macro\", temperature: 0.1, messages: [ { role: \"user\", content: \"当前UTC时间是 \" + new Date().toISOString() + \"。严禁调用任何工具、终端命令或网页搜索，直接作答。请列出未来24小时内针对 XAUUSD-ECN 与 NAS100. 的高危财经事件禁交易时间窗（如美国CPI/PPI/非农/FOMC）。严格只输出纯JSON数组（不要Markdown代码块），每个元素必须包含字段：symbol（XAUUSD-ECN 或 NAS100.）、event_name、impact（HIGH 或 MEDIUM）、start_ts（ISO8601 UTC，如 2026-11-16T13:15:00Z）、end_ts（ISO8601 UTC）。若未来24小时无中高危事件，严格返回 []。\" } ] }) }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "id": "wf02-call-macro",
+      "name": "调用macro生成禁交易表",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [420, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const raw = $json.choices?.[0]?.message?.content || \"[]\";\nconst cleaned = raw.replace(/```json\\s*/gi, \"\").replace(/```/g, \"\").trim();\nlet events = [];\ntry {\n  const parsed = JSON.parse(cleaned);\n  if (Array.isArray(parsed)) events = parsed;\n} catch (e) {\n  throw new Error(\"macro 返回非合法 JSON: \" + raw);\n}\nconst valid = [];\nfor (const ev of events) {\n  if (!ev.symbol || !ev.event_name || !ev.start_ts || !ev.end_ts) continue;\n  const impact = ev.impact === \"HIGH\" ? \"HIGH\" : \"MEDIUM\";\n  const slug = String(ev.event_name).toLowerCase().replace(/[^a-z0-9]+/g, \"-\").slice(0, 24);\n  const event_id = `${ev.symbol}_${ev.start_ts}_${slug}`;\n  valid.push({\n    json: {\n      event_id,\n      symbol: String(ev.symbol),\n      event_name: String(ev.event_name),\n      impact,\n      start_ts: ev.start_ts,\n      end_ts: ev.end_ts,\n      source_agent: \"macro\"\n    }\n  });\n}\nif (valid.length === 0) {\n  return [{ json: { empty: true, raw_count: 0, summary: \"未来24小时无中高危宏观禁交易事件。\" } }];\n}\nreturn valid;"
+      },
+      "id": "wf02-parse",
+      "name": "解析与校验事件JSON",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [660, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "has-events",
+              "leftValue": "={{ $json.empty }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "notEquals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "wf02-if-events",
+      "name": "是否有禁交易事件",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [900, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO blackout_events (event_id, symbol, event_name, impact, start_ts, end_ts, source_agent)\nVALUES ($1, $2, $3, $4, $5::timestamptz, $6::timestamptz, $7)\nON CONFLICT (event_id) DO UPDATE SET\n  impact = EXCLUDED.impact,\n  end_ts = EXCLUDED.end_ts;",
+        "options": {
+          "queryReplacement": "={{ $json.event_id }},={{ $json.symbol }},={{ $json.event_name }},={{ $json.impact }},={{ $json.start_ts }},={{ $json.end_ts }},={{ $json.source_agent }}"
+        }
+      },
+      "id": "wf02-pg-upsert",
+      "name": "写入blackout_events",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1160, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nconst lines = items.map(i => {\n  const d = i.json;\n  if (d.empty) return d.summary;\n  return `- [${d.impact}] ${d.symbol} | ${d.event_name} (${d.start_ts} ~ ${d.end_ts})`;\n});\nconst unique = [...new Set(lines)];\nreturn [{ json: { text: \"📅 [WF-02 宏观禁交易日历]\\n\" + unique.join(\"\\n\") } }];"
+      },
+      "id": "wf02-format-msg",
+      "name": "汇总飞书消息",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1400, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO audit_log (actor, action, detail)\nVALUES ('macro', 'WF-02_BLACKOUT_SYNC', $1::jsonb);",
+        "options": {
+          "queryReplacement": "={{ JSON.stringify({ message: $json.text }) }}"
+        }
+      },
+      "id": "wf02-audit",
+      "name": "写入audit_log",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1620, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://open.feishu.cn/open-apis/bot/v2/hook/REPLACE_WITH_YOUR_FEISHU_WEBHOOK",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ msg_type: \"text\", content: { text: $('汇总飞书消息').item.json.text } }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "wf02-feishu",
+      "name": "推送飞书宏观日历",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1840, 300]
+    }
+  ],
+  "connections": {
+    "每日0730触发": {
+      "main": [[{ "node": "调用macro生成禁交易表", "type": "main", "index": 0 }]]
+    },
+    "调用macro生成禁交易表": {
+      "main": [[{ "node": "解析与校验事件JSON", "type": "main", "index": 0 }]]
+    },
+    "解析与校验事件JSON": {
+      "main": [[{ "node": "是否有禁交易事件", "type": "main", "index": 0 }]]
+    },
+    "是否有禁交易事件": {
+      "main": [
+        [{ "node": "写入blackout_events", "type": "main", "index": 0 }],
+        [{ "node": "汇总飞书消息", "type": "main", "index": 0 }]
+      ]
+    },
+    "写入blackout_events": {
+      "main": [[{ "node": "汇总飞书消息", "type": "main", "index": 0 }]]
+    },
+    "汇总飞书消息": {
+      "main": [[{ "node": "写入audit_log", "type": "main", "index": 0 }]]
+    },
+    "写入audit_log": {
+      "main": [[{ "node": "推送飞书宏观日历", "type": "main", "index": 0 }]]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Shanghai"
+  }
+}

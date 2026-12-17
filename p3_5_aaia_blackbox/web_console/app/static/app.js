@@ -1,0 +1,817 @@
+/* Quant Team 全栈指挥中心 V3 — 零框架依赖交互逻辑与安全 Markdown 渲染器 */
+(() => {
+  "use strict";
+
+  const state = {
+    currentView: "overview",
+    wbTab: "split",
+    activeJobId: null,
+    pollTimer: null,
+    lastReportMd: "",
+    lastReportJson: "",
+    lastTerminalText: "",
+    strategies: [],
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function escapeHtml(s) {
+    return String(s ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  /* 严格防 XSS 的纯前端 Markdown 渲染器：先全量 HTML 转义再解析安全子集 */
+  function renderSafeMarkdown(md) {
+    if (!md || !md.trim()) {
+      return '<div class="card-sub">暂无可渲染的 Markdown 内容（纯脚本输出请查看右侧深色终端）。</div>';
+    }
+    let text = md.replace(/\r\n/g, "\n");
+    // 剥离 YAML frontmatter
+    text = text.replace(/^---\n[\s\S]*?\n---\n*/, "");
+
+    const codeBlocks = [];
+    text = text.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, _lang, code) => {
+      const idx = codeBlocks.length;
+      codeBlocks.push(`<pre><code>${escapeHtml(code.trimEnd())}</code></pre>`);
+      return `@@CODEBLOCK_${idx}@@`;
+    });
+
+    const lines = text.split("\n");
+    const out = [];
+    let i = 0;
+    const inlineFmt = (raw) => {
+      let s = escapeHtml(raw);
+      s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
+      s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+      return s;
+    };
+
+    while (i < lines.length) {
+      const line = lines[i];
+      const cbMatch = line.trim().match(/^@@CODEBLOCK_(\d+)@@$/);
+      if (cbMatch) {
+        out.push(codeBlocks[Number(cbMatch[1])]);
+        i += 1;
+        continue;
+      }
+      if (/^#{1,3}\s+/.test(line)) {
+        const level = line.match(/^(#{1,3})/)[1].length;
+        out.push(`<h${level}>${inlineFmt(line.replace(/^#{1,3}\s+/, ""))}</h${level}>`);
+        i += 1;
+        continue;
+      }
+      if (/^>\s?/.test(line)) {
+        const bq = [];
+        while (i < lines.length && /^>\s?/.test(lines[i])) {
+          bq.push(inlineFmt(lines[i].replace(/^>\s?/, "")));
+          i += 1;
+        }
+        out.push(`<blockquote>${bq.join("<br/>")}</blockquote>`);
+        continue;
+      }
+      // Markdown 表格
+      if (line.includes("|") && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
+        const parseRow = (r) => r.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+        const headers = parseRow(line);
+        i += 2;
+        const bodyRows = [];
+        while (i < lines.length && lines[i].includes("|") && lines[i].trim() !== "") {
+          bodyRows.push(parseRow(lines[i]));
+          i += 1;
+        }
+        const thead = `<thead><tr>${headers.map((h) => `<th>${inlineFmt(h)}</th>`).join("")}</tr></thead>`;
+        const tbody = `<tbody>${bodyRows.map((r) => `<tr>${r.map((c) => `<td>${inlineFmt(c)}</td>`).join("")}</tr>`).join("")}</tbody>`;
+        out.push(`<table>${thead}${tbody}</table>`);
+        continue;
+      }
+      if (/^\s*[-*]\s+/.test(line)) {
+        const items = [];
+        while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+          items.push(`<li>${inlineFmt(lines[i].replace(/^\s*[-*]\s+/, ""))}</li>`);
+          i += 1;
+        }
+        out.push(`<ul>${items.join("")}</ul>`);
+        continue;
+      }
+      if (line.trim() === "" || /^---+$/.test(line.trim())) {
+        i += 1;
+        continue;
+      }
+      out.push(`<p>${inlineFmt(line)}</p>`);
+      i += 1;
+    }
+    return out.join("\n");
+  }
+
+  async function apiFetch(url, opts = {}) {
+    const resp = await fetch(url, {
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
+      ...opts,
+    });
+    if (resp.status === 401) {
+      $("login-modal").classList.remove("hidden");
+      throw new Error("未认证，请先登录");
+    }
+    const text = await resp.text();
+    let data = {};
+    try { data = text ? JSON.parse(text) : {}; } catch { data = { detail: text }; }
+    if (!resp.ok) {
+      let msg = `HTTP ${resp.status}`;
+      if (typeof data.detail === "string") {
+        msg = data.detail;
+      } else if (Array.isArray(data.detail)) {
+        msg = data.detail.map((e) => `${(e.loc || []).join(".")}: ${e.msg || JSON.stringify(e)}`).join("; ");
+      } else if (data.detail && typeof data.detail === "object") {
+        msg = JSON.stringify(data.detail);
+      }
+      throw new Error(msg);
+    }
+    return data;
+  }
+
+  /* ---- 视图切换（确保总览页极简不堆砌，重型工作台仅在功能页展示） ---- */
+  function switchView(viewName) {
+    state.currentView = viewName;
+    document.querySelectorAll("#sidebar-nav .nav-item").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.view === viewName);
+    });
+    ["overview", "hermes", "n8n", "infra", "pipeline", "audit"].forEach((v) => {
+      const el = $(`view-${v}`);
+      if (el) el.classList.toggle("hidden", v !== viewName);
+    });
+    // 总览页保持极简清爽，不展示重型执行工作台；点击其他功能页（含归档跳转）时显示工作台
+    const showWb = viewName !== "overview" && viewName !== "hermes";
+    $("workbench-section").classList.toggle("hidden", !showWb);
+
+    if (viewName === "overview") loadOverview();
+    if (viewName === "hermes") loadHermesHealth();
+    if (viewName === "n8n") loadN8nStatus();
+  }
+
+  function applyWorkbenchTab(tab) {
+    state.wbTab = tab;
+    document.querySelectorAll(".wb-tab").forEach((b) => {
+      b.classList.toggle("active", b.dataset.wbtab === tab);
+    });
+    const body = $("wb-body");
+    const rep = $("wb-report-pane");
+    const term = $("wb-terminal-pane");
+
+    if (tab === "split") {
+      body.classList.remove("single");
+      rep.classList.remove("hidden");
+      term.classList.remove("hidden");
+      rep.innerHTML = renderSafeMarkdown(state.lastReportMd);
+    } else if (tab === "report") {
+      body.classList.add("single");
+      rep.classList.remove("hidden");
+      term.classList.add("hidden");
+      rep.innerHTML = renderSafeMarkdown(state.lastReportMd);
+    } else if (tab === "terminal") {
+      body.classList.add("single");
+      rep.classList.add("hidden");
+      term.classList.remove("hidden");
+    } else if (tab === "json") {
+      body.classList.add("single");
+      rep.classList.remove("hidden");
+      term.classList.add("hidden");
+      rep.innerHTML = `<pre><code>${escapeHtml(state.lastReportJson || "当前任务无独立 JSON 证据包。")}</code></pre>`;
+    }
+  }
+
+  /* ---- 加载 V3 今日情报总览 ---- */
+  async function loadOverview() {
+    try {
+      const dateVal = $("overview-date").value || "";
+      const q = dateVal ? `?date=${encodeURIComponent(dateVal)}` : "";
+      const data = await apiFetch(`/api/overview/daily${q}`);
+
+      if (!$("overview-date").value && data.date_cst) {
+        $("overview-date").value = data.date_cst;
+      }
+      $("overview-subtitle").textContent = `${data.date_cst} (CST) · 来自 macro / pm / 多智能体实时采集 · 详细运维工具已收归左侧菜单`;
+
+      // 更新顶部链接
+      if (data.n8n_public_url) {
+        $("btn-top-n8n").href = data.n8n_public_url;
+        $("link-n8n-public").href = data.n8n_public_url;
+      }
+      if (data.n8n_lan_url) $("link-n8n-lan").href = data.n8n_lan_url;
+
+      // KPI 1: 今日宏观事件
+      const macros = data.macro_events || [];
+      const highCount = macros.filter((m) => m.impact === "HIGH").length;
+      $("kpi-macro-count").textContent = `${macros.length} 条`;
+      $("kpi-macro-foot").textContent = highCount > 0 ? `其中高危 ${highCount} 条 · 已同步禁交窗` : "今日暂无高危宏观事件";
+      $("macro-count-label").textContent = `${macros.length} 项重点`;
+
+      // KPI 2: 账户净值与心跳
+      const acc = data.account || {};
+      const eq = acc.equity != null ? `$${Number(acc.equity).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : "--";
+      $("kpi-equity").textContent = eq;
+      const hbRate = acc.hb_24h ? `${((acc.normal_24h / acc.hb_24h) * 100).toFixed(1)}%` : "--";
+      const snapTs = acc.latest_ts_cst ? ` · 快照 ${acc.latest_ts_cst.slice(5, 16)}` : "";
+      $("kpi-hb-foot").textContent = `HK Bridge ${acc.bridge_state || "Unknown"} · 24h ${hbRate}${snapTs}`;
+
+      // KPI 3: 今日智能体产出
+      const bb = data.blackbox || {};
+      $("kpi-today-decisions").textContent = `${bb.today_rows || 0} 条记录`;
+      $("kpi-pending-g4").textContent = `待 CIO 终审 ${data.pending_g4_count || 0} 项` + (data.pending_g4_top ? ` (${data.pending_g4_top})` : "");
+
+      // KPI 4 & 顶部 A1 链徽章
+      const pillChain = $("pill-chain");
+      if (!data.adl_initialized) {
+        $("kpi-health-text").textContent = "待初始化";
+        $("kpi-health-foot").textContent = "请先在 NUC 执行 01_run_aaia_db_init.sh";
+        pillChain.className = "telemetry-pill warn";
+        pillChain.innerHTML = '<span class="dot amber"></span>A1链: 待建表';
+      } else if ((bb.chain_breaks || 0) > 0) {
+        $("kpi-health-text").textContent = "断链告警";
+        $("kpi-health-text").className = "kpi-value";
+        $("kpi-health-text").style.color = "var(--red)";
+        $("kpi-health-foot").textContent = `检测到 ${bb.chain_breaks} 处哈希异常`;
+        pillChain.className = "telemetry-pill err";
+        pillChain.innerHTML = '<span class="dot red"></span>A1链: TAMPER';
+      } else {
+        $("kpi-health-text").textContent = "全部正常";
+        $("kpi-health-text").style.color = "";
+        $("kpi-health-foot").textContent = `黑匣子 ${bb.total_rows || 0} 条 · 尾链 ${bb.tail_hash || "GENESIS"}`;
+        pillChain.className = "telemetry-pill ok";
+        pillChain.innerHTML = `<span class="dot green"></span>A1链: VERIFIED (${bb.total_rows || 0})`;
+      }
+
+      // 渲染宏观新闻列表
+      const macroBox = $("overview-macro-list");
+      if (macros.length === 0) {
+        macroBox.innerHTML = '<div class="card-sub">当日及未来 24 小时暂无中高危宏观禁交易事件记录（WF-02 每日 07:30 自动采集）。</div>';
+      } else {
+        macroBox.innerHTML = macros.map((ev) => {
+          const isHigh = ev.impact === "HIGH";
+          return `
+            <div class="news-item">
+              <div class="news-head">
+                <div class="news-title">
+                  <span class="badge ${isHigh ? "red" : "amber"}">${isHigh ? "HIGH 高危" : "MEDIUM 中危"}</span>
+                  <span>${escapeHtml(ev.event_name)}</span>
+                </div>
+                <span class="news-window ${isHigh ? "" : "med"}">禁交窗 ${escapeHtml(ev.start_cst)} ~ ${escapeHtml(ev.end_cst)} CST</span>
+              </div>
+              <div class="news-desc">由 <span class="mono">${escapeHtml(ev.source_agent)}</span> 写入 <span class="mono">blackout_events</span>（UTC: ${escapeHtml(ev.start_utc)}）</div>
+              <div class="news-tags"><span class="sym-tag">${escapeHtml(ev.symbol)}</span></div>
+            </div>
+          `;
+        }).join("");
+      }
+
+      // 渲染 PM 日结简报
+      const pm = data.pm_briefing;
+      if (pm && pm.report) {
+        $("overview-pm-briefing").textContent = pm.report;
+        $("pm-briefing-time").textContent = `WF-04 · ${pm.ts_cst || ""}`;
+        $("pm-briefing-trace").textContent = pm.trace_id || "--";
+      } else {
+        $("overview-pm-briefing").textContent = "暂无 WF-04 运营日结简报（周二至周六 05:30 自动生成）。";
+        $("pm-briefing-trace").textContent = "--";
+      }
+
+      // 渲染智能体动态与研究情报流（优先展示黑匣子决策，其次 audit_log / research_queue）
+      const feedBox = $("overview-agent-feed");
+      const feedItems = [];
+      (bb.recent_decisions || []).slice(0, 6).forEach((d) => {
+        feedItems.push({
+          time: d.ts_cst,
+          actor: d.actor,
+          badgeCls: d.veto_flag === true ? "red" : (d.actor === "human_cio" ? "amber" : "blue"),
+          text: `[${d.workflow_id}] ${d.ref_id} · ${d.output_preview || "(无文本摘要)"}`,
+          traceId: d.trace_id,
+          strategyId: d.ref_id,
+        });
+      });
+      if (feedItems.length === 0) {
+        (data.audit_feed || []).slice(0, 6).forEach((a) => {
+          feedItems.push({
+            time: `${a.date_cst.slice(5)} ${a.ts_cst}`,
+            actor: a.actor,
+            badgeCls: "blue",
+            text: `${a.action} ${a.strategy_id ? `(${a.strategy_id})` : ""} · ${a.summary}`,
+            traceId: a.trace_id || "",
+            strategyId: a.strategy_id || "",
+          });
+        });
+      }
+      if (feedItems.length === 0) {
+        feedBox.innerHTML = '<div class="card-sub">暂无智能体决策或研究情报记录。</div>';
+      } else {
+        feedBox.innerHTML = feedItems.map((it) => `
+          <div class="feed-row">
+            <div class="feed-left">
+              <span class="feed-time">${escapeHtml(it.time)}</span>
+              <span class="badge ${it.badgeCls}">${escapeHtml(it.actor)}</span>
+              <span class="feed-text" title="${escapeHtml(it.text)}">${escapeHtml(it.text)}</span>
+            </div>
+            <button class="link-action" data-trace="${escapeHtml(it.traceId)}" data-sid="${escapeHtml(it.strategyId)}">在智能体审计中溯源 →</button>
+          </div>
+        `).join("");
+        feedBox.querySelectorAll(".link-action").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const tid = btn.dataset.trace || "";
+            const sid = btn.dataset.sid || "";
+            switchView("audit");
+            $("exp-trace-id").value = tid;
+            $("exp-strategy-id").value = tid ? "" : sid;
+            triggerJob("/api/jobs/explain_decision", {
+              strategy_id: tid ? "" : sid,
+              trace_id: tid,
+              latest: 3,
+            });
+          });
+        });
+      }
+    } catch (err) {
+      console.error("loadOverview failed:", err);
+    }
+  }
+
+  /* ---- 加载 Hermes 10 席探活与顶部节点状态 ---- */
+  async function loadHermesHealth() {
+    try {
+      const data = await apiFetch("/api/hermes/health");
+      const s = data.summary;
+      $("hermes-summary-badge").textContent = `${s.online} / ${s.total} 在线`;
+      $("hermes-summary-badge").className = s.online === s.total ? "badge green" : "badge amber";
+
+      // 更新顶部单行遥测胶囊
+      const pMac = $("pill-mac");
+      pMac.className = s.mac_online > 0 ? "telemetry-pill ok" : "telemetry-pill warn";
+      pMac.innerHTML = `<span class="dot ${s.mac_online > 0 ? "green" : "amber"}"></span>Mac: ${s.mac_online}/${s.mac_total}`;
+
+      const pNuc = $("pill-nuc");
+      pNuc.className = s.nuc_online === s.nuc_total ? "telemetry-pill ok" : "telemetry-pill warn";
+      pNuc.innerHTML = `<span class="dot ${s.nuc_online === s.nuc_total ? "green" : "amber"}"></span>NUC: ${s.nuc_online}/${s.nuc_total}`;
+
+      const hk = data.infra.hk_bridge;
+      const pHk = $("pill-hk");
+      pHk.className = hk.online ? "telemetry-pill ok mono" : "telemetry-pill err mono";
+      pHk.innerHTML = `<span class="dot ${hk.online ? "green" : "red"}"></span>HK MT5: ${hk.online ? `${hk.latency_ms}ms` : "离线"}`;
+
+      const renderTile = (a) => `
+        <div class="agent-tile ${a.online ? "" : "offline"}">
+          <div class="agent-tile-head">
+            <span class="agent-name"><span class="dot ${a.online ? "green" : "amber"}"></span>${escapeHtml(a.name)}</span>
+            <span class="agent-lat ${a.online ? "" : "offline"}">${a.online ? `${a.latency_ms}ms` : "离线/休眠"}</span>
+          </div>
+          <div class="agent-meta">${escapeHtml(a.role_cn)} · <span class="mono">:${a.port}</span></div>
+          <div class="agent-model">${escapeHtml(a.model_id)}</div>
+        </div>
+      `;
+
+      $("hermes-nuc-grid").innerHTML = data.agents.filter((a) => a.node === "NUC").map(renderTile).join("");
+      $("hermes-mac-grid").innerHTML = data.agents.filter((a) => a.node === "MAC").map(renderTile).join("");
+
+      const infraItems = [
+        { title: "NUC Bridge Relay (:8701)", d: data.infra.relay, desc: "HMAC 跨境签名中继（零 LLM）" },
+        { title: "NUC OOS Backtest (:8702)", d: data.infra.backtest, desc: "AST 静态审计 + 确定性回测沙盒" },
+        { title: "HK MT5 Bridge (:8700)", d: data.infra.hk_bridge, desc: "香港节点 VTMarkets-Demo 只读桥" },
+      ];
+      $("infra-services-grid").innerHTML = infraItems.map((x) => `
+        <div class="agent-tile ${x.d.online ? "" : "offline"}">
+          <div class="agent-tile-head">
+            <span class="agent-name"><span class="dot ${x.d.online ? "green" : "red"}"></span>${escapeHtml(x.title)}</span>
+            <span class="agent-lat ${x.d.online ? "" : "offline"}">${x.d.online ? `${x.d.latency_ms}ms` : "异常"}</span>
+          </div>
+          <div class="agent-meta">${escapeHtml(x.desc)} · ${escapeHtml(x.d.detail || "")}</div>
+        </div>
+      `).join("");
+    } catch (err) {
+      console.error("loadHermesHealth failed:", err);
+    }
+  }
+
+  /* ---- 加载 n8n 拓扑遥测与策略下拉框 ---- */
+  async function loadN8nStatus() {
+    try {
+      const d = await apiFetch("/api/n8n/status");
+      $("svg-wf01-meta").textContent = `market_bars · ${d.wf01_total_bars || 0} 根`;
+      $("svg-wf02-meta").textContent = `生效事件 ${d.wf02_active_events || 0} · ${d.wf02_last_sync || "--"}`;
+      $("svg-wf07-meta").textContent = `${d.wf07_state || "Unknown"} · ${d.wf07_last_hb || "--"}`;
+      $("svg-wf04-meta").textContent = `最近生成: ${d.wf04_last_report || "--"}`;
+      $("svg-wf09-meta").textContent = `q:${d.wf09_queued || 0} run:${d.wf09_running || 0} ok:${d.wf09_done || 0}`;
+      $("svg-wf05-meta").textContent = `策略总数: ${d.wf05_strategies_count || 0}`;
+      $("svg-wf06-meta").textContent = `最近评审: ${d.wf06_last_ic || "--"}`;
+
+      state.strategies = d.strategies || [];
+      const opts = state.strategies.length
+        ? state.strategies.map((s) => `<option value="${escapeHtml(s.strategy_id)}">${escapeHtml(s.strategy_id)} (${escapeHtml(s.stage)})</option>`).join("")
+        : '<option value="">暂无已登记策略</option>';
+      $("wf06-strategy-select").innerHTML = opts;
+      $("so-strategy-id").innerHTML = opts;
+
+      if (d.symbols && d.symbols.length) {
+        $("backfill-symbol").innerHTML = '<option value="">全部已注册品种</option>' +
+          d.symbols.map((sym) => `<option value="${escapeHtml(sym)}">${escapeHtml(sym)}</option>`).join("");
+      }
+    } catch (err) {
+      console.error("loadN8nStatus failed:", err);
+    }
+  }
+
+  /* ---- 加载左侧历史归档 ---- */
+  async function loadArchives() {
+    try {
+      const data = await apiFetch("/api/reports");
+      const box = $("sidebar-archives");
+      const list = data.reports || [];
+      if (list.length === 0) {
+        box.innerHTML = '<div class="card-sub" style="padding:6px 10px;">暂无已生成底稿或日志</div>';
+        return;
+      }
+      box.innerHTML = list.slice(0, 8).map((r) => `
+        <button class="archive-item" data-kind="${escapeHtml(r.kind)}" data-file="${escapeHtml(r.filename)}">
+          <div class="archive-name truncate" title="${escapeHtml(r.filename)}">${escapeHtml(r.filename)}</div>
+          <div class="archive-meta">
+            <span class="badge ${r.kind === "audit" ? "green" : (r.kind === "dossier" ? "blue" : "")}">${escapeHtml(r.label)}</span>
+            <span class="mono">${escapeHtml(r.mtime_cst)}</span>
+          </div>
+        </button>
+      `).join("");
+
+      box.querySelectorAll(".archive-item").forEach((btn) => {
+        btn.addEventListener("click", () => openArchivedReport(btn.dataset.kind, btn.dataset.file));
+      });
+    } catch (err) {
+      console.error("loadArchives failed:", err);
+    }
+  }
+
+  async function openArchivedReport(kind, filename) {
+    try {
+      const r = await apiFetch(`/api/reports/${encodeURIComponent(kind)}/${encodeURIComponent(filename)}`);
+      switchView("audit");
+      $("wb-cmd").textContent = `归档查看: ${r.filename}`;
+      $("wb-status-badge").textContent = "历史归档";
+      $("wb-status-badge").className = "badge blue";
+      if (kind === "task") {
+        state.lastReportMd = "";
+        state.lastTerminalText = r.content || "";
+        state.lastReportJson = "";
+        $("wb-terminal-pane").textContent = state.lastTerminalText;
+        applyWorkbenchTab("terminal");
+      } else {
+        state.lastReportMd = r.content || "";
+        state.lastReportJson = r.json_content || "";
+        state.lastTerminalText = `归档文件: ${r.filename}\n大小: ${(r.content || "").length} 字符`;
+        $("wb-terminal-pane").textContent = state.lastTerminalText;
+        applyWorkbenchTab("report");
+      }
+      updateDownloadLinks(kind, r.filename, kind, r.json_filename);
+    } catch (err) {
+      alert("打开归档失败: " + err.message);
+    }
+  }
+
+  function updateDownloadLinks(mdKind, mdFile, jsonKind, jsonFile) {
+    const dlMd = $("btn-dl-md");
+    const dlJson = $("btn-dl-json");
+    if (mdFile && mdKind) {
+      dlMd.href = `/api/reports/${encodeURIComponent(mdKind)}/${encodeURIComponent(mdFile)}/download`;
+      dlMd.classList.remove("hidden");
+    } else {
+      dlMd.classList.add("hidden");
+    }
+    if (jsonFile && jsonKind) {
+      dlJson.href = `/api/reports/${encodeURIComponent(jsonKind)}/${encodeURIComponent(jsonFile)}/download`;
+      dlJson.classList.remove("hidden");
+    } else {
+      dlJson.classList.add("hidden");
+    }
+  }
+
+  /* ---- 通用异步脚本作业触发 + 实时轮询终端流 ---- */
+  async function triggerJob(endpoint, payload = {}) {
+    if (state.pollTimer) {
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    }
+    $("workbench-section").classList.remove("hidden");
+    $("wb-status-badge").textContent = "提交中...";
+    $("wb-status-badge").className = "badge amber";
+    $("wb-terminal-pane").textContent = "正在启动受控白名单子进程...";
+    state.lastReportMd = "";
+    state.lastReportJson = "";
+    updateDownloadLinks("", "", "", "");
+
+    try {
+      const summary = await apiFetch(endpoint, { method: "POST", body: JSON.stringify(payload) });
+      state.activeJobId = summary.job_id;
+      $("wb-cmd").textContent = summary.cmd_display;
+      $("wb-status-badge").textContent = "运行中...";
+      $("wb-status-badge").className = "badge amber";
+      applyWorkbenchTab("split");
+
+      const pollOnce = async () => {
+        if (!state.activeJobId) return;
+        const job = await apiFetch(`/api/jobs/${encodeURIComponent(state.activeJobId)}`);
+        state.lastTerminalText = job.output || "";
+        const term = $("wb-terminal-pane");
+        term.textContent = state.lastTerminalText;
+        term.scrollTop = term.scrollHeight;
+
+        if (job.status !== "running") {
+          clearInterval(state.pollTimer);
+          state.pollTimer = null;
+          const sec = job.duration_ms != null ? `${(job.duration_ms / 1000).toFixed(2)}s` : "--";
+          const ok = job.status === "succeeded";
+          $("wb-status-badge").textContent = `${ok ? "执行完成" : "执行失败"} · Exit ${job.exit_code} · ${sec}`;
+          $("wb-status-badge").className = ok ? (job.exit_code === 0 ? "badge green" : "badge amber") : "badge red";
+
+          if (job.md_content) {
+            state.lastReportMd = job.md_content;
+            state.lastReportJson = job.json_content || "";
+            applyWorkbenchTab("split");
+          } else {
+            state.lastReportMd = `### ${job.title}\n\n- 状态：**${job.status}** (Exit \`${job.exit_code}\`)\n- 耗时：\`${sec}\`\n- 完整输出请见右侧终端（或归档日志 \`${job.log_filename}\`）。`;
+            applyWorkbenchTab("split");
+          }
+          updateDownloadLinks(job.md_kind, job.md_filename, job.json_kind, job.json_filename);
+          if ((job.action === "hk_diagnose" || job.action === "hk_heal") && job.json_content) {
+            renderHkDiagResult(job.json_content);
+            loadHermesHealth();
+            if (job.action === "hk_heal") loadOverview();
+          }
+          loadArchives();
+        }
+      };
+
+      await pollOnce();
+      state.pollTimer = setInterval(pollOnce, 1000);
+    } catch (err) {
+      $("wb-status-badge").textContent = "启动失败";
+      $("wb-status-badge").className = "badge red";
+      $("wb-terminal-pane").textContent = `[ERROR] ${err.message}`;
+    }
+  }
+
+  /* ---- 渲染 HK MT5 4 跳诊断结果到基建卡片 ---- */
+  function renderHkDiagResult(jsonText) {
+    try {
+      const data = typeof jsonText === "string" ? JSON.parse(jsonText) : jsonText;
+      const finalObj = data.after || data.before || {};
+      const hops = Array.isArray(finalObj.hops) ? finalObj.hops : [];
+      const rootCause = data.final_root_cause || finalObj.root_cause || "UNKNOWN";
+      const ok = Boolean(data.final_ok ?? finalObj.ok);
+
+      const badge = $("hk-diag-root-badge");
+      if (badge) {
+        badge.textContent = ok ? "OK · 全链路健康" : `异常 · ${rootCause}`;
+        badge.className = ok ? "badge green mono" : "badge red mono";
+      }
+
+      const container = $("hk-diag-hops");
+      if (container && hops.length > 0) {
+        container.innerHTML = hops.map((h) => `
+          <div class="agent-tile ${h.ok ? "" : "offline"}">
+            <div class="agent-tile-head">
+              <span class="agent-name"><span class="dot ${h.ok ? "green" : "red"}"></span>${escapeHtml(h.hop)}</span>
+              <span class="agent-lat ${h.ok ? "" : "offline"}">${h.ok ? `${h.elapsed_ms}ms` : `HTTP ${h.status_code}`}</span>
+            </div>
+            <div class="agent-meta">${escapeHtml(h.detail || "")}</div>
+          </div>
+        `).join("");
+      }
+    } catch (err) {
+      console.error("renderHkDiagResult failed:", err);
+    }
+  }
+
+  /* ---- 绑定全部按钮与表单事件 ---- */
+  function bindEvents() {
+    // 左侧导航
+    document.querySelectorAll("#sidebar-nav .nav-item").forEach((btn) => {
+      btn.addEventListener("click", () => switchView(btn.dataset.view));
+    });
+    // 首页快捷入口跳转
+    document.querySelectorAll("[data-jump]").forEach((btn) => {
+      btn.addEventListener("click", () => switchView(btn.dataset.jump));
+    });
+    // 工作台视图切换
+    document.querySelectorAll(".wb-tab").forEach((btn) => {
+      btn.addEventListener("click", () => applyWorkbenchTab(btn.dataset.wbtab));
+    });
+
+    $("btn-global-refresh").addEventListener("click", () => {
+      loadHermesHealth();
+      loadOverview();
+      loadN8nStatus();
+      loadArchives();
+    });
+    $("btn-refresh-overview").addEventListener("click", loadOverview);
+    $("overview-date").addEventListener("change", loadOverview);
+    $("btn-probe-hermes").addEventListener("click", loadHermesHealth);
+    $("btn-refresh-n8n").addEventListener("click", loadN8nStatus);
+
+    // P0-P1 按钮
+    $("btn-run-smoke").addEventListener("click", () => {
+      triggerJob("/api/jobs/smoke_tool_calling", {
+        target: $("smoke-target").value,
+        rounds: Number($("smoke-rounds").value || 5),
+      });
+    });
+    $("btn-run-heartbeat").addEventListener("click", () => {
+      triggerJob("/api/jobs/hk_heartbeat", {});
+    });
+    $("btn-run-hk-diagnose").addEventListener("click", () => {
+      triggerJob("/api/jobs/hk_diagnose", {
+        symbols: ($("hk-diag-symbols").value || "XAUUSD-ECN,NAS100.").trim(),
+      });
+    });
+    $("btn-run-hk-heal").addEventListener("click", () => {
+      const syms = ($("hk-diag-symbols").value || "XAUUSD-ECN,NAS100.").trim();
+      const force = Boolean($("hk-heal-force").checked);
+      if (!confirm(`确认向 HK 执行桥发起受控 MT5 IPC 重连并复检吗？\n校验品种：${syms}\n（仅重连 MT5 IPC，绝不触碰 Frozen 锁仓保护，本次操作将写入审计日志）`)) {
+        return;
+      }
+      triggerJob("/api/jobs/hk_heal", {
+        symbols: syms,
+        force,
+        reason: "web_console_manual_heal",
+      });
+    });
+    $("btn-copy-hk-fallback").addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText($("hk-fallback-cmd").textContent || "");
+        const btn = $("btn-copy-hk-fallback");
+        const prev = btn.textContent;
+        btn.textContent = "已复制";
+        setTimeout(() => { btn.textContent = prev; }, 1500);
+      } catch (err) {
+        alert("复制失败，请手动选中命令复制");
+      }
+    });
+
+    // P3 按钮
+    $("btn-run-backfill").addEventListener("click", () => {
+      triggerJob("/api/jobs/backfill_bars", {
+        symbol: $("backfill-symbol").value,
+        count: Number($("backfill-count").value || 500),
+      });
+    });
+    $("btn-run-canary").addEventListener("click", () => {
+      triggerJob("/api/jobs/canary_traps", {});
+    });
+    $("btn-run-baseline").addEventListener("click", () => {
+      triggerJob("/api/jobs/baseline_g0_g4", {});
+    });
+
+    // n8n 快捷触发
+    $("btn-run-wf06").addEventListener("click", () => {
+      const sid = $("wf06-strategy-select").value;
+      if (!sid) { alert("请先选择策略 ID"); return; }
+      triggerJob("/api/jobs/wf06_trigger", {
+        strategy_id: sid,
+        report_text: $("wf06-report-text").value,
+      });
+    });
+    $("btn-run-wf09").addEventListener("click", async () => {
+      try {
+        const res = await apiFetch("/api/jobs/wf09_enqueue", {
+          method: "POST",
+          body: JSON.stringify({
+            strategy_id: $("wf09-strategy-id").value,
+            target_agent: $("wf09-agent").value,
+            stage: "G0",
+            task: $("wf09-task").value,
+          }),
+        });
+        $("workbench-section").classList.remove("hidden");
+        $("wb-cmd").textContent = "INSERT INTO research_queue (WF-09)";
+        $("wb-status-badge").textContent = "已入队";
+        $("wb-status-badge").className = "badge green";
+        state.lastTerminalText = JSON.stringify(res, null, 2);
+        state.lastReportMd = `### WF-09 任务已成功入队\n\n- Job ID: \`${res.queued?.job_id}\`\n- 目标角色: \`${res.queued?.target_agent}\`\n- 状态: \`${res.queued?.status}\`（将在 <= 2 分钟内被 Mac 算力队列消费）`;
+        $("wb-terminal-pane").textContent = state.lastTerminalText;
+        applyWorkbenchTab("split");
+        loadN8nStatus();
+      } catch (err) {
+        alert("任务入队失败: " + err.message);
+      }
+    });
+
+    // 智能体审计按钮
+    $("btn-run-audit").addEventListener("click", () => {
+      triggerJob("/api/jobs/aaia_audit", { days: Number($("audit-days").value || 30) });
+    });
+    $("btn-run-explain").addEventListener("click", () => {
+      const rawId = $("exp-trace-id").value.trim();
+      const isJob = rawId.startsWith("job_");
+      triggerJob("/api/jobs/explain_decision", {
+        strategy_id: $("exp-strategy-id").value.trim(),
+        trace_id: isJob ? "" : rawId,
+        job_id: isJob ? rawId : "",
+        date: $("exp-date").value || "",
+        workflow: $("exp-workflow").value,
+        latest: 3,
+        ai_summary: $("exp-ai-summary").checked,
+      });
+    });
+    $("btn-run-explain-latest").addEventListener("click", () => {
+      triggerJob("/api/jobs/explain_decision", { latest: 3, ai_summary: $("exp-ai-summary").checked });
+    });
+
+    // 复制输出
+    $("btn-copy-output").addEventListener("click", async () => {
+      const txt = state.wbTab === "json" ? state.lastReportJson : (state.wbTab === "report" ? state.lastReportMd : state.lastTerminalText);
+      try {
+        await navigator.clipboard.writeText(txt || "");
+        $("btn-copy-output").textContent = "已复制";
+        setTimeout(() => { $("btn-copy-output").textContent = "复制输出"; }, 1200);
+      } catch {
+        alert("浏览器不允许自动剪贴板，请手动选中复制。");
+      }
+    });
+
+    // CIO 终审弹窗
+    const closeSignoff = () => {
+      $("signoff-modal").classList.add("hidden");
+      $("signoff-error").classList.add("hidden");
+    };
+    $("btn-open-signoff-modal").addEventListener("click", () => {
+      loadN8nStatus();
+      $("so-confirm-phrase").value = "";
+      $("signoff-error").classList.add("hidden");
+      $("signoff-modal").classList.remove("hidden");
+    });
+    $("btn-close-signoff").addEventListener("click", closeSignoff);
+    $("btn-cancel-signoff").addEventListener("click", closeSignoff);
+    $("btn-submit-signoff").addEventListener("click", async () => {
+      const sid = $("so-strategy-id").value;
+      const reason = $("so-reason").value.trim();
+      const phrase = $("so-confirm-phrase").value.trim();
+      const errBox = $("signoff-error");
+      if (!sid || reason.length < 4) {
+        errBox.textContent = "请选择策略 ID 并填写至少 4 字的审批理由。";
+        errBox.classList.remove("hidden");
+        return;
+      }
+      const capRaw = $("so-capital-cap").value.trim();
+      closeSignoff();
+      await triggerJob("/api/jobs/cio_signoff", {
+        strategy_id: sid,
+        decision: $("so-decision").value,
+        reason,
+        trace_id: $("so-trace-id").value.trim(),
+        capital_cap: capRaw ? Number(capRaw) : null,
+        promote_g5: $("so-promote-g5").checked,
+        override_veto: $("so-override-veto").checked,
+        confirm_phrase: phrase,
+      });
+    });
+
+    // 登录 / 登出
+    const doLogin = async () => {
+      const errBox = $("login-error");
+      errBox.classList.add("hidden");
+      try {
+        const res = await apiFetch("/api/auth/login", {
+          method: "POST",
+          body: JSON.stringify({ username: $("login-user").value, password: $("login-pass").value }),
+        });
+        $("login-modal").classList.add("hidden");
+        $("user-badge").textContent = `Human CIO (${res.user}) · 已认证`;
+        bootstrapData();
+      } catch (err) {
+        errBox.textContent = err.message;
+        errBox.classList.remove("hidden");
+      }
+    };
+    $("btn-do-login").addEventListener("click", doLogin);
+    $("login-pass").addEventListener("keydown", (e) => { if (e.key === "Enter") doLogin(); });
+    $("btn-logout").addEventListener("click", async () => {
+      await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
+      $("user-badge").textContent = "Human CIO · 未登录";
+      $("login-modal").classList.remove("hidden");
+    });
+  }
+
+  async function bootstrapData() {
+    await Promise.allSettled([loadOverview(), loadHermesHealth(), loadN8nStatus(), loadArchives()]);
+  }
+
+  async function init() {
+    bindEvents();
+    try {
+      const me = await apiFetch("/api/auth/me");
+      $("user-badge").textContent = `Human CIO (${me.user}) · 已认证`;
+      if (me.n8n_public_url) $("btn-top-n8n").href = me.n8n_public_url;
+      await bootstrapData();
+    } catch {
+      $("login-modal").classList.remove("hidden");
+    }
+  }
+
+  document.addEventListener("DOMContentLoaded", init);
+})();

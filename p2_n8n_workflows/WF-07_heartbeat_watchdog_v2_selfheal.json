@@ -1,0 +1,410 @@
+{
+  "name": "WF-07_心跳监控与账户快照落库",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 1
+            }
+          ]
+        }
+      },
+      "id": "1bf1a7bd-29b2-48f5-93aa-b8f0b5f22e93",
+      "name": "每1分钟触发",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -64,
+        144
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.docker.internal:8701/heartbeat",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ nuc_ts: Math.floor(Date.now() / 1000), note: \"n8n-wf07\" }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "dbba76be-f1a8-4acd-b511-8f8d9b5066f4",
+      "name": "请求NUC签名中继心跳",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        176,
+        144
+      ],
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "6QcEF9fpNX5XuR43",
+          "name": "Header Auth(Quant Relay Auth)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO account_snapshot (ts, equity, margin_level, positions, bridge_state)\nVALUES (to_timestamp($1), $2, $3, $4::jsonb, $5)\nON CONFLICT (ts) DO NOTHING;",
+        "options": {
+          "queryReplacement": "={{ $json.ts }},={{ $json.equity }},={{ $json.margin_level }},={{ JSON.stringify($json.positions_by_magic || {}) }},={{ $json.bridge_state }}"
+        }
+      },
+      "id": "47440533-d693-4f03-8d20-8127c42849cb",
+      "name": "写入account_snapshot",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        432,
+        48
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "Fx9kGIsIzX41SXx1",
+          "name": "Postgres (quant_ops)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const staticData = $getWorkflowStaticData('global');\nconst now = Date.now();\nconst HEAL_COOLDOWN_MS = 10 * 60 * 1000; // 10 分钟自愈防风暴冷却\nconst MAX_HEAL_STREAK = 3;               // 连续失败 3 次熔断\n\nconst raw = $input.first().json || {};\nconst errMsg = raw.error?.message || raw.message || JSON.stringify(raw);\nconst isIpcLike = /-10001|-10004|ipc|503|账户读取失败|disconnected/i.test(errMsg);\nconst lastHealTs = Number(staticData.lastHealTs || 0);\nconst healFailStreak = Number(staticData.healFailStreak || 0);\n\nlet shouldHeal = false;\nlet healSkipReason = '';\n\nif (!isIpcLike) {\n  healSkipReason = '非 MT5 IPC 断线故障（跳过重连，直接诊断）';\n} else if (healFailStreak >= MAX_HEAL_STREAK) {\n  healSkipReason = `自动自愈已连续失败 ${healFailStreak} 次并触发熔断，需人工介入`;\n} else if (lastHealTs > 0 && (now - lastHealTs) < HEAL_COOLDOWN_MS) {\n  const remainSec = Math.ceil((HEAL_COOLDOWN_MS - (now - lastHealTs)) / 1000);\n  healSkipReason = `处于 10 分钟自愈冷却期（剩余 ${remainSec} 秒）`;\n} else {\n  shouldHeal = true;\n  staticData.lastHealTs = now;\n}\n\nreturn [{\n  json: {\n    is_net_error: true,\n    err_msg: errMsg,\n    is_ipc_like: isIpcLike,\n    should_heal: shouldHeal,\n    heal_skip_reason: healSkipReason,\n    heal_fail_streak: healFailStreak\n  }\n}];"
+      },
+      "id": "74f0df3b-5649-4889-8890-d5814d2b9f21",
+      "name": "标记网络或中继故障",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        432,
+        272
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const staticData = $getWorkflowStaticData('global');\nconst now = Date.now();\nconst COOLDOWN_MS = 30 * 60 * 1000;\nconst input = $input.first().json || {};\n\nlet key = '';\nlet text = '';\n\nif (input.is_net_error) {\n  if (input.tried_heal) {\n    staticData.healFailStreak = Number(staticData.healFailStreak || 0) + 1;\n  }\n  const streak = Number(staticData.healFailStreak || 0);\n  const rc = input.root_cause || 'NET_ERROR';\n  key = `net_error:${rc}`;\n  text = [\n    `🚨 [WF-07 心跳与诊断告警] 根因: ${rc}`,\n    `自愈状态: ${input.heal_summary || '未触发'} (连续失败=${streak})`,\n    `处置建议: ${input.remediation || '请登录 HK WinServer 检查 MT5 与 mt5_bridge'}`,\n    `原始报错: ${String(input.err_msg || '').slice(0, 260)}`,\n    '(同故障每 30 分钟最多提醒 1 次)'\n  ].join('\\n');\n} else {\n  let hb = null;\n  let healedNow = false;\n  try {\n    const retryItems = $('自愈后重试心跳').all();\n    if (retryItems.length > 0 && retryItems[0].json && retryItems[0].json.bridge_state) {\n      hb = retryItems[0].json;\n      healedNow = true;\n    }\n  } catch (e) {}\n  if (!hb) {\n    hb = $('请求NUC签名中继心跳').first().json || {};\n  }\n\n  if (hb.bridge_state === 'Normal' && hb.terminal_connected === true) {\n    staticData.healFailStreak = 0;\n    if (healedNow) {\n      staticData.lastAlertKey = '';\n      staticData.lastAlertTs = 0;\n      return [{ json: { text: `✅ [WF-07 MT5 IPC 自动自愈成功] 已完成受控重连并恢复账户快照落库\\nbridge_state: ${hb.bridge_state}\\nlogin: ${hb.login}\\nequity: ${hb.equity}` } }];\n    }\n    if (staticData.lastAlertKey) {\n      const prev = staticData.lastAlertKey;\n      staticData.lastAlertKey = '';\n      staticData.lastAlertTs = 0;\n      return [{ json: { text: `✅ [WF-07 恢复正常] HK 执行桥已从 (${prev}) 恢复为 Normal\\nequity: ${hb.equity}` } }];\n    }\n    return [];\n  }\n  key = `state:${hb.bridge_state}:${hb.terminal_connected}`;\n  text = `⚠️ [WF-07 监控告警] HK 执行桥状态异常\\nbridge_state: ${hb.bridge_state}\\nterminal_connected: ${hb.terminal_connected}\\nequity: ${hb.equity}\\n(同状态每 30 分钟最多提醒 1 次)`;\n}\n\nconst lastKey = staticData.lastAlertKey || '';\nconst lastTs = Number(staticData.lastAlertTs || 0);\nif (key !== lastKey || (now - lastTs) >= COOLDOWN_MS) {\n  staticData.lastAlertKey = key;\n  staticData.lastAlertTs = now;\n  return [{ json: { text } }];\n}\nreturn [];"
+      },
+      "id": "33371349-4fb1-4fac-a6b0-313cc776ba07",
+      "name": "30分钟告警冷却与恢复判定",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1440,
+        208
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://open.feishu.cn/open-apis/bot/v2/hook/REPLACE_WITH_YOUR_FEISHU_WEBHOOK",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ msg_type: \"text\", content: { text: $json.text } }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "e5c27e0f-2fa6-4326-9a9e-bcd74a0414aa",
+      "name": "推送飞书告警与恢复通知",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1696,
+        208
+      ]
+    },
+    {
+      "id": "bd74461c-6bbd-4737-94cb-f5c56f569d98",
+      "name": "是否触发MT5自动重连",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        656,
+        272
+      ],
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "wf07-cond-heal",
+              "leftValue": "={{ $json.should_heal }}",
+              "operator": {
+                "operation": "true",
+                "singleValue": true,
+                "type": "boolean"
+              },
+              "rightValue": ""
+            }
+          ],
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": "2"
+          }
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "1b1f1d4d-e7a5-4a06-9656-0fa5accc63e8",
+      "name": "触发MT5受控IPC重连",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        912,
+        208
+      ],
+      "parameters": {
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "jsonBody": "={{ JSON.stringify({ reason: \"wf07_auto_heal\", force: false }) }}",
+        "method": "POST",
+        "options": {
+          "timeout": 20000
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "url": "http://host.docker.internal:8701/admin/reconnect-mt5"
+      },
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "6QcEF9fpNX5XuR43",
+          "name": "Header Auth(Quant Relay Auth)"
+        }
+      }
+    },
+    {
+      "id": "ccef1d8e-405c-43b6-97cb-05771e4fe8ef",
+      "name": "自愈后重试心跳",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1168,
+        144
+      ],
+      "parameters": {
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "jsonBody": "={{ JSON.stringify({ nuc_ts: Math.floor(Date.now() / 1000), note: \"n8n-wf07-post-heal\" }) }}",
+        "method": "POST",
+        "options": {
+          "timeout": 15000
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "url": "http://host.docker.internal:8701/heartbeat"
+      },
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "6QcEF9fpNX5XuR43",
+          "name": "Header Auth(Quant Relay Auth)"
+        }
+      }
+    },
+    {
+      "id": "c526effd-deae-4376-9d79-fafc625a88ae",
+      "name": "拉取HK诊断根因",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        912,
+        416
+      ],
+      "parameters": {
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "method": "GET",
+        "options": {
+          "timeout": 15000
+        },
+        "url": "http://host.docker.internal:8701/diagnose"
+      },
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "6QcEF9fpNX5XuR43",
+          "name": "Header Auth(Quant Relay Auth)"
+        }
+      }
+    },
+    {
+      "id": "4ef0d1f1-48ec-4539-9e0e-74d951064814",
+      "name": "汇总自愈与诊断结果",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1168,
+        368
+      ],
+      "parameters": {
+        "jsCode": "const base = $('标记网络或中继故障').first().json || {};\nconst cur = $input.first().json || {};\nconst triedHeal = Boolean(base.should_heal);\nconst diagObj = cur.diagnostics || (cur.root_cause ? cur : null);\nconst rootCause = diagObj?.root_cause || (base.is_ipc_like ? 'MT5_IPC_DISCONNECTED' : 'HK_OR_RELAY_ERROR');\nconst remediation = diagObj?.remediation || cur.error?.message || '请检查 HK WinServer MT5 客户端与 mt5_bridge 进程';\nconst healSummary = triedHeal\n  ? `已触发自动重连但仍未恢复（错误: ${cur.error?.message || JSON.stringify(cur.reconnect || cur).slice(0, 220)}）`\n  : (base.heal_skip_reason || '未触发重连');\n\nreturn [{\n  json: {\n    is_net_error: true,\n    tried_heal: triedHeal,\n    root_cause: rootCause,\n    remediation,\n    heal_summary: healSummary,\n    err_msg: base.err_msg || cur.error?.message || 'unknown'\n  }\n}];"
+      }
+    }
+  ],
+  "connections": {
+    "每1分钟触发": {
+      "main": [
+        [
+          {
+            "node": "请求NUC签名中继心跳",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "请求NUC签名中继心跳": {
+      "main": [
+        [
+          {
+            "node": "写入account_snapshot",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "标记网络或中继故障",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "写入account_snapshot": {
+      "main": [
+        [
+          {
+            "node": "30分钟告警冷却与恢复判定",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "30分钟告警冷却与恢复判定": {
+      "main": [
+        [
+          {
+            "node": "推送飞书告警与恢复通知",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "标记网络或中继故障": {
+      "main": [
+        [
+          {
+            "node": "是否触发MT5自动重连",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "是否触发MT5自动重连": {
+      "main": [
+        [
+          {
+            "node": "触发MT5受控IPC重连",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "拉取HK诊断根因",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "触发MT5受控IPC重连": {
+      "main": [
+        [
+          {
+            "node": "自愈后重试心跳",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "汇总自愈与诊断结果",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "自愈后重试心跳": {
+      "main": [
+        [
+          {
+            "node": "写入account_snapshot",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "汇总自愈与诊断结果",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "拉取HK诊断根因": {
+      "main": [
+        [
+          {
+            "node": "汇总自愈与诊断结果",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "汇总自愈与诊断结果",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "汇总自愈与诊断结果": {
+      "main": [
+        [
+          {
+            "node": "30分钟告警冷却与恢复判定",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "availableInMCP": true,
+    "timeSavedMode": "fixed",
+    "errorWorkflow": "IU8Px6u1pL9yzIB3",
+    "callerPolicy": "workflowsFromSameOwner"
+  }
+}

@@ -1,0 +1,163 @@
+{
+  "name": "WF-06_投委会四方对抗评审",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "wf06/ic-review",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "wf06-webhook",
+      "name": "接收G4投委会评审Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [160, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT s.strategy_id, s.stage, s.symbols,\n  (SELECT coalesce(json_agg(json_build_object('stage', ga.stage, 'kind', ga.kind, 'git_commit', ga.git_commit, 'author', ga.author, 'created_at', ga.created_at) ORDER BY ga.created_at ASC), '[]'::json) FROM gate_artifact ga WHERE ga.strategy_id = s.strategy_id) AS gate_artifacts,\n  (SELECT coalesce(json_agg(json_build_object('id', al.id, 'ts', al.ts, 'actor', al.actor, 'action', al.action, 'detail', al.detail) ORDER BY al.id ASC), '[]'::json) FROM audit_log al WHERE al.strategy_id = s.strategy_id) AS audit_chain,\n  (SELECT row_to_json(o) FROM oos_eval_log o WHERE o.strategy_id = s.strategy_id ORDER BY o.id DESC LIMIT 1) AS latest_oos\nFROM strategy s\nWHERE s.strategy_id = $1;",
+        "options": {
+          "queryReplacement": "={{ $json.body.strategy_id }}"
+        }
+      },
+      "id": "wf06-db-audit",
+      "name": "拉取数据库关口与OOS留痕",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [380, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.docker.internal:8643/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: \"validator\", temperature: 0.2, messages: [{ role: \"user\", content: \"严禁调用任何工具。请以独立复核官视角审阅以下策略描述与确定性IS/OOS统计（不含源码），强制提出至少3个可疑点或潜在漏洞（重点查shift方向、样本外衰减、成本拖累与离群值）：\\n策略ID: \" + $('接收G4投委会评审Webhook').first().json.body.strategy_id + \"\\n研究描述: \" + ($('接收G4投委会评审Webhook').first().json.body.report_text || '未提供') + \"\\nOOS校验快照: \" + JSON.stringify($json.latest_oos) }] }) }}",
+        "options": { "timeout": 180000 }
+      },
+      "id": "wf06-validator",
+      "name": "1_validator独立盲审挑刺",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [620, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.docker.internal:8644/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: \"risk\", temperature: 0.1, messages: [{ role: \"user\", content: \"严禁调用任何工具。你是首席风控官，请结合 OOS 记录与 validator 挑刺意见评估尾部风险。必须严格在回复最后一行输出如下 JSON：{\\\"veto\\\": true/false, \\\"risk_note\\\": \\\"一句话风控结论\\\"}。若 OOS 夏普<IS 一半、或回撤过大、或逻辑有硬伤，必须设 veto=true。\\nOOS记录: \" + JSON.stringify($('拉取数据库关口与OOS留痕').first().json.latest_oos) + \"\\nValidator意见: \" + ($json.choices?.[0]?.message?.content || '') }] }) }}",
+        "options": { "timeout": 180000 }
+      },
+      "id": "wf06-risk",
+      "name": "2_risk风控一票否决审查",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [860, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.docker.internal:8646/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: \"compliance\", temperature: 0.1, messages: [{ role: \"user\", content: \"严禁调用任何工具。请逐条核验以下策略的逐门 artifact 列表与 audit_log 状态迁移链（确认是否严格按 G0->G1->G2->G3 顺序无跳关且 OOS passed=true）：\\n当前stage: \" + $('拉取数据库关口与OOS留痕').first().json.stage + \"\\n逐门gate_artifacts: \" + JSON.stringify($('拉取数据库关口与OOS留痕').first().json.gate_artifacts) + \"\\n完整audit_chain: \" + JSON.stringify($('拉取数据库关口与OOS留痕').first().json.audit_chain) + \"\\nOOS日志: \" + JSON.stringify($('拉取数据库关口与OOS留痕').first().json.latest_oos) + \"\\n请严格在回复末尾输出：{\\\"compliant\\\": true/false, \\\"note\\\": \\\"合规说明\\\"}\" }] }) }}",
+        "options": { "timeout": 180000 }
+      },
+      "id": "wf06-compliance",
+      "name": "3_compliance审计合规核查",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1100, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.docker.internal:8647/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: \"cio-advisor\", temperature: 0.2, messages: [{ role: \"user\", content: \"严禁调用任何工具。请以CIO投委会顾问身份汇总各方意见，执行事前验尸（Pre-mortem：假设未来6个月该策略失败的最可能原因），并给出中文《G4投委会表决摘要》（不超过350字）：\\nValidator: \" + ($('1_validator独立盲审挑刺').first().json.choices?.[0]?.message?.content || '') + \"\\nRisk: \" + ($('2_risk风控一票否决审查').first().json.choices?.[0]?.message?.content || '') + \"\\nCompliance: \" + ($json.choices?.[0]?.message?.content || '') }] }) }}",
+        "options": { "timeout": 180000 }
+      },
+      "id": "wf06-cio",
+      "name": "4_cio-advisor事前验尸汇总",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1340, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const req = $('接收G4投委会评审Webhook').first().json.body;\nconst riskText = $('2_risk风控一票否决审查').first().json.choices?.[0]?.message?.content || '';\nconst compText = $('3_compliance审计合规核查').first().json.choices?.[0]?.message?.content || '';\nconst cioText = $input.first().json.choices?.[0]?.message?.content || '';\nconst toHex = (s) => Array.from(new TextEncoder().encode(s), b => b.toString(16).padStart(2, '0')).join('');\n\nconst vetoMatch = riskText.match(/\\{[\\s\\S]*?\"veto\"\\s*:\\s*(true|false)[\\s\\S]*?\\}/i);\nconst compMatch = compText.match(/\\{[\\s\\S]*?\"compliant\"\\s*:\\s*(true|false)[\\s\\S]*?\\}/i);\n\nconst riskVeto = vetoMatch ? vetoMatch[1].toLowerCase() === 'true' : true;\nconst compliant = compMatch ? compMatch[1].toLowerCase() === 'true' : false;\nconst approvedForHumanCio = (!riskVeto && compliant);\n\nconst header = approvedForHumanCio\n  ? `🗳️ [WF-06 G4投委会通过 · 待人类CIO终审签字] 策略: ${req.strategy_id}`\n  : `⛔ [WF-06 G4投委会否决拦截] 策略: ${req.strategy_id} (risk_veto=${riskVeto}, compliant=${compliant})`;\n\nconst minutes = {\n  validator: $('1_validator独立盲审挑刺').first().json.choices?.[0]?.message?.content || '',\n  risk: riskText,\n  compliance: compText,\n  cio_advisor: cioText\n};\n\nreturn [{\n  json: {\n    strategy_id: req.strategy_id,\n    git_commit: req.git_commit || 'init',\n    approved_for_human_cio: approvedForHumanCio,\n    risk_veto: riskVeto,\n    compliant,\n    feishu_text: `${header}\\n\\n${cioText}`,\n    minutes,\n    minutes_hex: toHex(JSON.stringify(minutes))\n  }\n}];"
+      },
+      "id": "wf06-verdict",
+      "name": "解析否决票并生成纪要",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1580, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO gate_artifact (strategy_id, stage, kind, git_commit, author, payload)\nVALUES ($1, 'G4', 'ic_minutes', $2, 'ic_committee', convert_from(decode($3, 'hex'), 'UTF8')::jsonb)\nON CONFLICT (strategy_id, stage, kind) DO UPDATE SET payload = EXCLUDED.payload, created_at = now();\n\nINSERT INTO audit_log (actor, action, strategy_id, detail)\nVALUES ('ic_committee', $4, $1, jsonb_build_object('risk_veto', $5::boolean, 'compliant', $6::boolean));",
+        "options": {
+          "queryReplacement": "={{ $json.strategy_id }},={{ $json.git_commit }},={{ $json.minutes_hex }},={{ $json.approved_for_human_cio ? 'IC_APPROVED_PENDING_CIO' : 'IC_VETOED' }},={{ $json.risk_veto }},={{ $json.compliant }}"
+        }
+      },
+      "id": "wf06-save-db",
+      "name": "落库投委会纪要与审计",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1820, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://open.feishu.cn/open-apis/bot/v2/hook/REPLACE_WITH_YOUR_FEISHU_WEBHOOK",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ msg_type: \"text\", content: { text: $('解析否决票并生成纪要').first().json.feishu_text } }) }}",
+        "options": { "timeout": 10000 }
+      },
+      "id": "wf06-feishu",
+      "name": "推送飞书投委会决议",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2060, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($('解析否决票并生成纪要').first().json) }}"
+      },
+      "id": "wf06-resp",
+      "name": "返回投委会表决JSON",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [2280, 300]
+    }
+  ],
+  "connections": {
+    "接收G4投委会评审Webhook": { "main": [[{"node": "拉取数据库关口与OOS留痕", "type": "main", "index": 0}]] },
+    "拉取数据库关口与OOS留痕": { "main": [[{"node": "1_validator独立盲审挑刺", "type": "main", "index": 0}]] },
+    "1_validator独立盲审挑刺": { "main": [[{"node": "2_risk风控一票否决审查", "type": "main", "index": 0}]] },
+    "2_risk风控一票否决审查": { "main": [[{"node": "3_compliance审计合规核查", "type": "main", "index": 0}]] },
+    "3_compliance审计合规核查": { "main": [[{"node": "4_cio-advisor事前验尸汇总", "type": "main", "index": 0}]] },
+    "4_cio-advisor事前验尸汇总": { "main": [[{"node": "解析否决票并生成纪要", "type": "main", "index": 0}]] },
+    "解析否决票并生成纪要": { "main": [[{"node": "落库投委会纪要与审计", "type": "main", "index": 0}]] },
+    "落库投委会纪要与审计": { "main": [[{"node": "推送飞书投委会决议", "type": "main", "index": 0}]] },
+    "推送飞书投委会决议": { "main": [[{"node": "返回投委会表决JSON", "type": "main", "index": 0}]] }
+  },
+  "active": false,
+  "settings": { "executionOrder": "v1", "timezone": "Asia/Shanghai" }
+}

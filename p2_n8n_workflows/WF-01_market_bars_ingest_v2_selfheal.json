@@ -1,0 +1,456 @@
+{
+  "name": "WF-01_同源历史K线导入",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 15
+            }
+          ]
+        }
+      },
+      "id": "85dafef2-f360-4d67-ab66-088033827e9d",
+      "name": "每15分钟触发",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const targets = [\n  { symbol: \"XAUUSD-ECN\", timeframe: \"M15\", count: 100 },\n  { symbol: \"XAUUSD-ECN\", timeframe: \"H1\",  count: 100 },\n  { symbol: \"NAS100.\",    timeframe: \"M15\", count: 100 },\n  { symbol: \"NAS100.\",    timeframe: \"H1\",  count: 100 }\n];\nreturn targets.map(t => ({ json: t }));"
+      },
+      "id": "ef2c16f8-5c3a-450b-aa61-b9fd3c3a1779",
+      "name": "构造双品种双周期任务",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        224,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "url": "http://host.docker.internal:8701/rates",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "symbol",
+              "value": "={{ $json.symbol }}"
+            },
+            {
+              "name": "timeframe",
+              "value": "={{ $json.timeframe }}"
+            },
+            {
+              "name": "count",
+              "value": "={{ $json.count }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 20000
+        }
+      },
+      "id": "80e677bd-ff13-4772-9537-2dc93ae00ec3",
+      "name": "从NUC中继拉取K线",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        464,
+        0
+      ],
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "6QcEF9fpNX5XuR43",
+          "name": "Header Auth(Quant Relay Auth)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const rows = [];\nfor (const item of $input.all()) {\n  const { symbol, timeframe, rates } = item.json;\n  if (!Array.isArray(rates)) continue;\n  for (const r of rates) {\n    rows.push({\n      json: {\n        symbol,\n        timeframe,\n        time: r.time,\n        open: r.open,\n        high: r.high,\n        low: r.low,\n        close: r.close,\n        tick_volume: r.tick_volume,\n        spread: r.spread\n      }\n    });\n  }\n}\nreturn rows;"
+      },
+      "id": "3a262ed0-0c59-4bdd-8340-c04ddf0aa316",
+      "name": "展开K线为独立数据行",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        704,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO market_bars (symbol, timeframe, bar_time, open, high, low, close, tick_volume, spread)\nVALUES ($1, $2, to_timestamp($3), $4, $5, $6, $7, $8, $9)\nON CONFLICT (symbol, timeframe, bar_time) DO UPDATE SET\n  open = EXCLUDED.open,\n  high = EXCLUDED.high,\n  low = EXCLUDED.low,\n  close = EXCLUDED.close,\n  tick_volume = EXCLUDED.tick_volume,\n  spread = EXCLUDED.spread,\n  ingested_at = now();",
+        "options": {
+          "queryReplacement": "={{ $json.symbol }},={{ $json.timeframe }},={{ $json.time }},={{ $json.open }},={{ $json.high }},={{ $json.low }},={{ $json.close }},={{ $json.tick_volume }},={{ $json.spread }}"
+        }
+      },
+      "id": "10d60b1e-3574-4b67-b031-7e1026f3c7e6",
+      "name": "幂等写入market_bars",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        944,
+        0
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "Fx9kGIsIzX41SXx1",
+          "name": "Postgres (quant_ops)"
+        }
+      }
+    },
+    {
+      "id": "d32a825a-5db2-42a0-8270-0bc91c78087e",
+      "name": "调用HK根因诊断",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        704,
+        240
+      ],
+      "parameters": {
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "method": "GET",
+        "options": {
+          "timeout": 15000
+        },
+        "url": "http://host.docker.internal:8701/diagnose"
+      },
+      "onError": "continueErrorOutput",
+      "executeOnce": true,
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "6QcEF9fpNX5XuR43",
+          "name": "Header Auth(Quant Relay Auth)"
+        }
+      }
+    },
+    {
+      "id": "f765d56f-39db-428c-a6b8-6b47ead1cbbd",
+      "name": "判定根因与自愈策略",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        944,
+        240
+      ],
+      "parameters": {
+        "jsCode": "const diagItem = $input.first().json || {};\nlet fetchErrs = [];\ntry {\n  fetchErrs = $('从NUC中继拉取K线').all().map(x => x.json?.error?.message || x.json?.message || '').filter(Boolean);\n} catch (e) {}\nconst sampleErr = fetchErrs[0] || diagItem.error?.message || 'unknown_fetch_error';\n\nlet rootCause = diagItem.root_cause || '';\nif (!rootCause) {\n  if (/-10001|-10004|ipc|503|品种不存在或不可用/i.test(sampleErr)) {\n    rootCause = 'MT5_IPC_DISCONNECTED_SUSPECTED';\n  } else {\n    rootCause = 'WF01_FETCH_ERROR';\n  }\n}\n\nconst healableCauses = new Set(['MT5_IPC_DISCONNECTED', 'MT5_TERMINAL_OFFLINE', 'MT5_IPC_DISCONNECTED_SUSPECTED']);\nconst shouldHeal = healableCauses.has(rootCause);\n\nreturn [{\n  json: {\n    root_cause: rootCause,\n    should_heal: shouldHeal,\n    remediation: diagItem.remediation || '请登录 HK WinServer 检查 MT5 客户端与执行桥',\n    sample_error: String(sampleErr).slice(0, 300),\n    failed_count: fetchErrs.length\n  }\n}];"
+      }
+    },
+    {
+      "id": "cf3e6caa-fd58-45f0-b3b7-07b8dbe5d1aa",
+      "name": "是否执行单次IPC自愈",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1184,
+        240
+      ],
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "wf01-cond-heal",
+              "leftValue": "={{ $json.should_heal }}",
+              "operator": {
+                "operation": "true",
+                "singleValue": true,
+                "type": "boolean"
+              },
+              "rightValue": ""
+            }
+          ],
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": "2"
+          }
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "23e4c44a-c635-4283-a984-22bbf5f5d74b",
+      "name": "单次触发MT5重连",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1424,
+        144
+      ],
+      "parameters": {
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "jsonBody": "={{ JSON.stringify({ reason: \"wf01_auto_heal\", force: false }) }}",
+        "method": "POST",
+        "options": {
+          "timeout": 20000
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "url": "http://host.docker.internal:8701/admin/reconnect-mt5"
+      },
+      "onError": "continueErrorOutput",
+      "executeOnce": true,
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "6QcEF9fpNX5XuR43",
+          "name": "Header Auth(Quant Relay Auth)"
+        }
+      }
+    },
+    {
+      "id": "f8db4052-0a94-4c32-9bf1-9bc67a68d803",
+      "name": "重建K线重试任务",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1664,
+        80
+      ],
+      "parameters": {
+        "jsCode": "const targets = $('构造双品种双周期任务').all().map(x => ({ json: x.json }));\nreturn targets;"
+      }
+    },
+    {
+      "id": "e8028f54-63eb-4f2b-afb9-d598b95c6b3b",
+      "name": "单次重试拉取K线",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1904,
+        80
+      ],
+      "parameters": {
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "method": "GET",
+        "options": {
+          "timeout": 20000
+        },
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "symbol",
+              "value": "={{ $json.symbol }}"
+            },
+            {
+              "name": "timeframe",
+              "value": "={{ $json.timeframe }}"
+            },
+            {
+              "name": "count",
+              "value": "={{ $json.count }}"
+            }
+          ]
+        },
+        "sendQuery": true,
+        "url": "http://host.docker.internal:8701/rates"
+      },
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "6QcEF9fpNX5XuR43",
+          "name": "Header Auth(Quant Relay Auth)"
+        }
+      }
+    },
+    {
+      "id": "34a5fdf7-c89f-4f9b-bef4-4c3bc091224d",
+      "name": "写入WF01故障审计",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1664,
+        336
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "options": {
+          "queryReplacement": "={{ JSON.stringify({ workflow: 'WF-01', root_cause: $('判定根因与自愈策略').first().json.root_cause, remediation: $('判定根因与自愈策略').first().json.remediation, sample_error: $('判定根因与自愈策略').first().json.sample_error, last_error: $json.error?.message || $json.message || '' }) }}"
+        },
+        "query": "INSERT INTO audit_log (actor, action, strategy_id, detail)\nVALUES ('wf01', 'WF01_RATES_FETCH_FAILED', NULL, $1::jsonb)\nRETURNING id, ts;"
+      },
+      "executeOnce": true,
+      "credentials": {
+        "postgres": {
+          "id": "Fx9kGIsIzX41SXx1",
+          "name": "Postgres (quant_ops)"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "每15分钟触发": {
+      "main": [
+        [
+          {
+            "node": "构造双品种双周期任务",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "构造双品种双周期任务": {
+      "main": [
+        [
+          {
+            "node": "从NUC中继拉取K线",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "从NUC中继拉取K线": {
+      "main": [
+        [
+          {
+            "node": "展开K线为独立数据行",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "调用HK根因诊断",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "展开K线为独立数据行": {
+      "main": [
+        [
+          {
+            "node": "幂等写入market_bars",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "调用HK根因诊断": {
+      "main": [
+        [
+          {
+            "node": "判定根因与自愈策略",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "判定根因与自愈策略",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "判定根因与自愈策略": {
+      "main": [
+        [
+          {
+            "node": "是否执行单次IPC自愈",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "是否执行单次IPC自愈": {
+      "main": [
+        [
+          {
+            "node": "单次触发MT5重连",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "写入WF01故障审计",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "单次触发MT5重连": {
+      "main": [
+        [
+          {
+            "node": "重建K线重试任务",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "写入WF01故障审计",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "重建K线重试任务": {
+      "main": [
+        [
+          {
+            "node": "单次重试拉取K线",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "单次重试拉取K线": {
+      "main": [
+        [
+          {
+            "node": "展开K线为独立数据行",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "写入WF01故障审计",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "availableInMCP": true,
+    "timeSavedMode": "fixed",
+    "errorWorkflow": "IU8Px6u1pL9yzIB3",
+    "callerPolicy": "workflowsFromSameOwner"
+  }
+}
