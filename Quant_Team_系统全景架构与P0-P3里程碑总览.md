@@ -11,7 +11,7 @@ sources:
   - p3_research_pipeline/P3_实施复盘与验收报告.md
   - p3_5_aaia_blackbox/AAIA_Decision_Blackbox_Implementation_Plan.md
   - p3_5_aaia_blackbox/web_console/Web_Console_Implementation_Plan.md
-last_updated: 2026-12-17
+last_updated: 2026-12-18
 ---
 
 # Quant Team 系统全景架构、核心机制与 P0-P3.5 里程碑总览
@@ -35,9 +35,9 @@ last_updated: 2026-12-17
 
 | 岗位 | Profile / 服务 | 宿主机与监听端点 | 现行模型 / 实现 | 权限边界（CISA 最小特权） |
 | :--- | :--- | :--- | :--- | :--- |
-| 量化研究员 | `researcher` | Mac `100.91.179.27:8651` | oMLX · **`Qwen4-35B-A3B-4bit`** | 只读 IS 数据、立项构思与研报 |
-| 组合构建 | `constructor` | Mac `100.91.179.27:8652` | oMLX · **`Qwen4-35B-A3B-4bit`** | 只读 IS 数据、组合相关性与权重 |
-| 量化开发 | `quantdev` | Mac `100.91.179.27:8653` | oMLX · **`Qwen4-35B-A3B-4bit`** | 实现 `BaseStrategy`、Gitea 提 PR（禁合 `main`） |
+| 量化研究员 | `researcher` | Mac `100.91.179.27:8651` | Google OAuth · **`gemini-4-neon`** | 只读 IS 数据、动态标的筛选提案与研报 |
+| 组合构建 | `constructor` | Mac `100.91.179.27:8652` | Google OAuth · **`gemini-4-neon`** | 只读 IS 数据、组合相关性、时段互补与权重 |
+| 量化开发 | `quantdev` | Mac `100.91.179.27:8653` | oMLX · **`Qwen4-35B-A3B-4bit`** | 实现 `BaseStrategy`、Gitea 提 PR（禁合 `main`，源码留本地） |
 | 独立复核官 | `validator` | NUC `172.17.0.1:8643` | DeepSeek · `deepseek-chat` | 禁调工具；仅看文字描述与 `:8702` 指标盲审挑刺 |
 | CRO 首席风控 | `risk` | NUC `172.17.0.1:8644` | DeepSeek · `deepseek-reasoner` | 禁调工具；尾部风险审查、拥有**一票否决权 (`veto`)** |
 | 组合经理 PM | `pm` | NUC `172.17.0.1:8645` | DeepSeek · `deepseek-chat` | 只读 24h 数据库聚合快照生成运营日结 |
@@ -94,17 +94,18 @@ last_updated: 2026-12-17
 - **确定性撮合与断网沙箱**：[engine_core.py](./p3_research_pipeline/backtest_engine/engine_core.py)（T 收盘信号 → T+1 开盘撮合、强扣点差滑点、手数精度与 `stops_level` 强检、Deflated Sharpe）、[sandbox_runner.py](./p3_research_pipeline/backtest_engine/sandbox_runner.py)（`python:3.12-alpine` `--network=none --read-only`）、[oos_backtest_service.py](./p3_research_pipeline/backtest_engine/oos_backtest_service.py)（`quant-backtest.service` @ `:8702`）。
 - **Mac 研发套件**：[template_strategy.py](./p3_research_pipeline/mac_dev_kit/template_strategy.py)、[local_is_research.py](./p3_research_pipeline/mac_dev_kit/local_is_research.py)。
 
-### 模块 5：n8n 7 条全自动编排工作流（现行生效版，旧版归档于 `archive/n8n_workflows_legacy/`）
+### 模块 5：n8n 8 条全自动编排工作流（现行生效版，旧版归档于 `archive/n8n_workflows_legacy/`）
 
 | 编号 | 现行生效工作流文件 | 触发方式 | 核心职责与关键防御 |
 | :--- | :--- | :--- | :--- |
-| **WF-01** | [WF-01_market_bars_ingest_v2_selfheal.json](./p2_n8n_workflows/WF-01_market_bars_ingest_v2_selfheal.json) | 定时每 15 分钟 | 拉取 K 线入库 `market_bars` + 失败调用 `/diagnose` 与单次 IPC 自愈重试（⚠️ 待与 [WF-01_market_bars_ingest_v2.json](./p3_research_pipeline/WF-01_market_bars_ingest_v2.json) 的动态 `symbol_registry` 读取合并为 `v3`） |
-| **WF-02** | [WF-02_macro_blackout_events_v2_aaia.json](./p3_5_aaia_blackbox/n8n_workflows/WF-02_macro_blackout_events_v2_aaia.json) | 每日定时 | 调 `macro (:8648)` 生成未来 24h CPI/FOMC/非农禁交易窗入 `blackout_events`、同步写入 AAIA 黑匣子并推飞书 |
+| **WF-01 v3** | [WF-01_market_bars_ingest_v3_dynamic_selfheal.json](./p2_n8n_workflows/WF-01_market_bars_ingest_v3_dynamic_selfheal.json) | 定时每 15 分钟 | 动态读取 `symbol_registry` 活跃品种入库 `market_bars` + 失败调用 `/diagnose` 与单次 IPC 自愈重试 |
+| **WF-02 v3** | [WF-02_macro_blackout_events_v3_dynamic_aaia.json](./p3_5_aaia_blackbox/n8n_workflows/WF-02_macro_blackout_events_v3_dynamic_aaia.json) | 每日定时 | 按 `symbol_registry` 与 `blackout_tags` 动态调用 `macro (:8648)` 生成禁交易窗入 `blackout_events`、写入 AAIA 黑匣子并推飞书 |
 | **WF-04** | [WF-04_pm_daily_report_v2_aaia.json](./p3_5_aaia_blackbox/n8n_workflows/WF-04_pm_daily_report_v2_aaia.json) | 周二~六 05:30 | 聚合 24h 净值/心跳可用率/K线/禁交易事件，调 `pm (:8645)` 生成简报、绑定输入快照落 AAIA 黑匣子并推飞书 |
 | **WF-05** | [WF-05_strategy_gate_fsm.json](./p3_research_pipeline/n8n_workflows/WF-05_strategy_gate_fsm.json) | Webhook `wf05/advance` | 严格控制 `G0→G1→G2→G3` 状态流转（跳关 409、回测失败 422）、Hex 防拆参落库 `gate_artifact` + `audit_log` |
 | **WF-06** | [WF-06_ic_committee_review_v2_aaia.json](./p3_5_aaia_blackbox/n8n_workflows/WF-06_ic_committee_review_v2_aaia.json) | Webhook `wf06/ic-review` | 扁平 SQL 拉取完整审计链 + OOS 快照 → 串行调用四席（超时 `180s`）→ Fail-Closed 全量写入 `agent_decision_log`（含 `reasoning_content`）+ 推飞书 |
 | **WF-07** | [WF-07_heartbeat_watchdog_v2_selfheal.json](./p2_n8n_workflows/WF-07_heartbeat_watchdog_v2_selfheal.json) | 每分钟 | 经 `:8701` 发签名心跳入 `account_snapshot`；内置 10 分钟自愈冷却 + 3 次失败熔断 + 30 分钟告警防风暴与根因诊断推送 |
-| **WF-09** | [WF-09_mac_queue_dispatcher_v2_aaia.json](./p3_5_aaia_blackbox/n8n_workflows/WF-09_mac_queue_dispatcher_v2_aaia.json) | 每 2 分钟 | 探测 `100.91.179.27:8651/health`，抢占 `research_queue` 路由至 Mac 3 席，含假阳性退回护栏与 AAIA 黑匣子落库 |
+| **WF-09** | [WF-09_mac_queue_dispatcher_v2_aaia.json](./p3_5_aaia_blackbox/n8n_workflows/WF-09_mac_queue_dispatcher_v2_aaia.json) | 每 2 分钟 | 探测 `100.91.179.27:8651/health`，抢占 `research_queue` 路由至 Mac 3 席，含假阳性退回护栏、别名防污染与 AAIA 黑匣子落库 |
+| **WF-10** | [WF-10_universe_admission_review.json](./p3_5_aaia_blackbox/n8n_workflows/WF-10_universe_admission_review.json) | Webhook `wf10/universe-propose` | 接收经 `:8702` 代理的 Mac 动态选标提案 → 独立重核 HK 合约目录与 12 上限 → 调二防 `risk (:8644)` 挑战 → Fail-Closed 落 AAIA + 飞书审批卡 |
 
 ### 模块 6：AAIA 决策黑匣子与 Quant Team 全栈指挥中心 V3（P3.5）
 - **防篡改黑匣子与 HITL 签字**：[01_init_aaia_blackbox.sql](./p3_5_aaia_blackbox/01_init_aaia_blackbox.sql)（`pg_advisory_xact_lock` + PG16 `sha256()` 链式触发器）、[02_record_cio_signoff.py](./p3_5_aaia_blackbox/02_record_cio_signoff.py)（人类 CIO 不可变终审签字）。
@@ -195,6 +196,7 @@ flowchart TD
 | **P2 只读运营 + 3-2-1 备份** | 2026-12 | `:8701` 签名中继、`WF-01/02/04/07`、`cloudflared http2`、4TB+NAS 三级备份 | 连续日结送达（心跳 `1440/1440 Normal`）；4TB 日备与 Synology `QuantArchive` 周归档实测通过 | [P2_实施复盘与架构原理全解.md](./p2_n8n_workflows/P2_实施复盘与架构原理全解.md) |
 | **P3 研发管线 + 投委会** | 2026-12-08 | `30,170` 根多周期 K 线、`:8702` OOS 隔离沙箱、`WF-05/06/09`、Mac 切 `100.91.179.27` + `Qwen4-35B-A3B-4bit` | 金丝雀 **4/4 全拦截**；`xau_donchian_1796721404` 走通 `G0→G4`（`compliant=true`, `risk_veto=true`, 飞书弹窗）；`WF-09` 真回复回写 `done` | [P3_实施复盘与验收报告.md](./p3_research_pipeline/P3_实施复盘与验收报告.md) |
 | **P3.5 AAIA 黑匣子 + Web V3** | 2026-12-09 | `agent_decision_log` 防篡改哈希链、`02/03/04` 签字/审计/溯源 CLI、4 条 AAIA 工作流、Docker Web 指挥中心 V3 (`:8710`) | 代码与部署手册齐备（待确认实机验收闭环并补齐复盘报告） | [AAIA_Decision_Blackbox_Implementation_Plan.md](./p3_5_aaia_blackbox/AAIA_Decision_Blackbox_Implementation_Plan.md) / [Web_Console_Implementation_Plan.md](./p3_5_aaia_blackbox/web_console/Web_Console_Implementation_Plan.md) |
+| **P3.6 动态标的物选择** | 2026-12-18 | HK `/symbols/catalog`、NUC `:8702` 70% IS 隔离+可降级宏观门面、Mac 5 维打分与 `gemini-4-neon` 选标 CLI、`WF-10` 对抗评审、`05_approve_universe_proposal.py`、`WF-01 v3`/`WF-02 v3` 全仓去硬编码 | 28/28 单元测试与全仓静态/安全合规验收全绿（待 NUC/HK 实机部署） | [README_Universe_Selection_部署与验收手册.md](./p3_research_pipeline/README_Universe_Selection_部署与验收手册.md) |
 | **P4 Demo 实战** | ⏳ 下一阶段 | 开放 HK `1404139` 模拟盘受控下单（锁死 `trade_mode=0`）、L1/L2/L3 硬风控、`exec_intent` 幂等对账、`WF-03/08`、补齐回测 Swap/跳空成本 | 待起草 `P4_Implementation_Plan.md` 提请审核 | — |
 | **P5 小资金实盘** | ⏳ 规划中 | 经人类 CIO 签字后以 5% 目标资金进入实盘 G6 孵化 | 待 P4 连续稳定验收后启动 | — |
 
