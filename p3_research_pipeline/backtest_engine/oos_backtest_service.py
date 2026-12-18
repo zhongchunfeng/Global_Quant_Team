@@ -17,6 +17,8 @@ import os
 import re
 import subprocess
 import sys
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -36,10 +38,24 @@ GITEA_URL = os.environ.get("GITEA_URL", "http://127.0.0.1:3001").rstrip("/")
 GITEA_TOKEN = os.environ.get("GITEA_TOKEN", "").strip()
 GITEA_REPO = os.environ.get("GITEA_REPO", "quant_cio/quant-strategies").strip("/")
 LOG_DIR = os.environ.get("BACKTEST_LOG_DIR", "/var/log/quant-backtest")
+RELAY_BASE_URL = os.environ.get("RELAY_BASE_URL", "http://172.17.0.1:8701").rstrip("/")
+RELAY_AUTH_TOKEN = os.environ.get("RELAY_AUTH_TOKEN", "").strip()
+N8N_BASE_URL = os.environ.get("N8N_BASE_URL", "http://127.0.0.1:5678").rstrip("/")
+OPENBB_MACRO_BASE_URL = os.environ.get("OPENBB_MACRO_BASE_URL", "http://127.0.0.1:8090").rstrip("/")
+OPENBB_MACRO_ENDPOINTS_JSON = os.environ.get("OPENBB_MACRO_ENDPOINTS_JSON", "").strip()
+OPENBB_API_KEY = os.environ.get("OPENBB_API_KEY", "").strip()
+OPENBB_TIMEOUT_SEC = max(1, int(os.environ.get("OPENBB_TIMEOUT_SEC", "3")))
+CATALOG_CACHE_TTL_SEC = max(30, int(os.environ.get("CATALOG_CACHE_TTL_SEC", "900")))
 
 ALLOWED_TIMEFRAMES = {"M1", "M5", "M15", "H1", "H4", "D1"}
+ASSET_CLASSES_RE = re.compile(r"^[A-Z,]{0,64}$")
 SYMBOL_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
 ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+ALLOWED_PROPOSAL_ACTIONS = {"onboard", "retire", "rebalance_pool"}
+MAX_PROPOSAL_BODY_BYTES = 512 * 1024
+
+_CATALOG_CACHE_LOCK = threading.Lock()
+_CATALOG_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 
 os.makedirs(LOG_DIR, exist_ok=True)
 logger = logging.getLogger("quant_backtest_service")
@@ -181,6 +197,207 @@ def split_is_oos(bars: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list
     return bars[:cut], bars[cut:]
 
 
+def _relay_get_json(path_and_query: str, timeout: int = 20) -> dict[str, Any]:
+    if not RELAY_AUTH_TOKEN:
+        raise RuntimeError("未配置 RELAY_AUTH_TOKEN，无法向 NUC 中继拉取数据")
+    req = urllib.request.Request(
+        f"{RELAY_BASE_URL}{path_and_query}",
+        method="GET",
+        headers={"Authorization": f"Bearer {RELAY_AUTH_TOKEN}"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def fetch_current_symbol_registry() -> list[dict[str, Any]]:
+    sql = """
+    SELECT coalesce(json_agg(row_to_json(t) ORDER BY t.symbol ASC), '[]'::json)::text
+    FROM (
+      SELECT symbol, description, asset_class, status, ingest_enabled,
+             ingest_timeframes, blackout_tags, max_lots_cap::float8,
+             volume_min::float8, trade_tick_value::float8, trade_tick_size::float8
+      FROM symbol_registry
+      ORDER BY symbol ASC
+    ) t;
+    """
+    return json.loads(_psql_query(sql) or "[]")
+
+
+def fetch_universe_catalog(refresh: bool = False, asset_classes: str = "FX,METAL,INDEX,ENERGY") -> dict[str, Any]:
+    """拉取 HK MT5 全量可交易目录（带 15 分钟 TTL 缓存）并附带当前 symbol_registry。"""
+    cleaned = asset_classes.strip().upper()
+    if not ASSET_CLASSES_RE.match(cleaned):
+        raise ValueError("非法 asset_classes 参数")
+    cache_key = cleaned or "DEFAULT"
+    now = time.time()
+    cached_hit = False
+    catalog_data: dict[str, Any] | None = None
+
+    if not refresh:
+        with _CATALOG_CACHE_LOCK:
+            entry = _CATALOG_CACHE.get(cache_key)
+            if entry and (now - entry[0]) < CATALOG_CACHE_TTL_SEC:
+                catalog_data = entry[1]
+                cached_hit = True
+
+    if catalog_data is None:
+        query = f"?{urllib.parse.urlencode({'asset_classes': cleaned})}" if cleaned else ""
+        catalog_data = _relay_get_json(f"/symbols/catalog{query}", timeout=25)
+        with _CATALOG_CACHE_LOCK:
+            _CATALOG_CACHE[cache_key] = (now, catalog_data)
+
+    registry = fetch_current_symbol_registry()
+    return {
+        "cached": cached_hit,
+        "ttl_sec": CATALOG_CACHE_TTL_SEC,
+        "catalog": catalog_data,
+        "current_registry": registry,
+    }
+
+
+def fetch_universe_is_snapshot(symbol: str, timeframe: str = "D1", count: int = 500) -> dict[str, Any]:
+    """为 Mac 选标模块提供强制物理截断（前 70% IS）的 D1 K 线快照。"""
+    if not SYMBOL_RE.match(symbol):
+        raise ValueError("非法 symbol 参数")
+    if timeframe != "D1":
+        raise ValueError("选标快照仅允许拉取 D1 周期，防止高负载与越权扫盘")
+    if count < 10 or count > 500:
+        raise ValueError("count 必须在 10~500 之间")
+
+    db_bars = fetch_market_bars(symbol, "D1")
+    source = "quant_ops_market_bars"
+    raw_bars = db_bars[-count:] if len(db_bars) >= 100 else []
+    if not raw_bars:
+        query = urllib.parse.urlencode({"symbol": symbol, "timeframe": "D1", "count": str(count)})
+        relay_payload = _relay_get_json(f"/rates?{query}", timeout=20)
+        raw_bars = list(relay_payload.get("rates") or [])
+        source = "hk_relay_is_truncated"
+
+    if len(raw_bars) < 100:
+        return {
+            "symbol": symbol,
+            "timeframe": "D1",
+            "source": source,
+            "total_raw_count": len(raw_bars),
+            "count": 0,
+            "split_note": "样本不足 100 根，拒绝返回以保护 IS/OOS 隔离",
+            "bars": [],
+        }
+
+    is_bars, _oos_discarded = split_is_oos(raw_bars)
+    return {
+        "symbol": symbol,
+        "timeframe": "D1",
+        "source": source,
+        "total_raw_count": len(raw_bars),
+        "count": len(is_bars),
+        "split_note": f"服务端已物理丢弃后 {int((1 - IS_RATIO) * 100)}% OOS 样本，仅返回前 {int(IS_RATIO * 100)}% IS",
+        "bars": is_bars,
+    }
+
+
+def fetch_macro_context() -> dict[str, Any]:
+    """聚合 quant_ops PIT 宏观基线与可选可降级的 OpenBB 宏观增强数据。"""
+    macro_sql = """
+    SELECT coalesce(json_agg(row_to_json(m)), '[]'::json)::text
+    FROM (
+      SELECT series_id, ref_period, release_time, actual::float8, forecast::float8, previous::float8, unit, source
+      FROM macro_indicators
+      ORDER BY release_time DESC
+      LIMIT 40
+    ) m;
+    """
+    blackout_sql = """
+    SELECT coalesce(json_agg(row_to_json(b)), '[]'::json)::text
+    FROM (
+      SELECT symbol, event_name, impact, start_ts, end_ts
+      FROM blackout_events
+      WHERE end_ts >= now() - interval '7 days'
+      ORDER BY start_ts DESC
+      LIMIT 40
+    ) b;
+    """
+    db_macro = json.loads(_psql_query(macro_sql) or "[]")
+    recent_blackouts = json.loads(_psql_query(blackout_sql) or "[]")
+
+    openbb_data: dict[str, Any] = {}
+    openbb_status = "disabled_unconfigured"
+    endpoints: dict[str, str] = {}
+    if OPENBB_MACRO_ENDPOINTS_JSON:
+        try:
+            parsed = json.loads(OPENBB_MACRO_ENDPOINTS_JSON)
+            if isinstance(parsed, dict):
+                endpoints = {str(k): str(v) for k, v in parsed.items() if str(v).startswith("/")}
+        except Exception as exc:
+            logger.warning("OPENBB_MACRO_ENDPOINTS_JSON 解析失败，降级回纯 MT5 基线: %s", exc)
+            openbb_status = "degraded_fallback"
+
+    if endpoints:
+        headers: dict[str, str] = {}
+        if OPENBB_API_KEY:
+            headers["Authorization"] = f"Bearer {OPENBB_API_KEY}"
+        any_ok = False
+        any_fail = False
+        for key, ep in endpoints.items():
+            try:
+                req = urllib.request.Request(f"{OPENBB_MACRO_BASE_URL}{ep}", headers=headers, method="GET")
+                with urllib.request.urlopen(req, timeout=OPENBB_TIMEOUT_SEC) as resp:
+                    openbb_data[key] = json.loads(resp.read().decode("utf-8"))
+                    any_ok = True
+            except Exception as exc:
+                logger.warning("OpenBB 端点 %s 获取失败，自动降级: %s", ep, exc)
+                any_fail = True
+        if any_ok and not any_fail:
+            openbb_status = "ok"
+        elif any_ok:
+            openbb_status = "partial_ok"
+        else:
+            openbb_status = "degraded_fallback"
+
+    mode = "hybrid_openbb" if openbb_status in {"ok", "partial_ok"} else "mt5_only_fallback"
+    return {
+        "macro_source_mode": mode,
+        "openbb_status": openbb_status,
+        "db_macro_indicators": db_macro,
+        "recent_blackouts": recent_blackouts,
+        "openbb_data": openbb_data,
+    }
+
+
+def forward_universe_proposal(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """校验 Mac 选标提案并由 NUC 本机代理转发至 WF-10 Webhook（零公网暴露）。"""
+    proposal_id = str(payload.get("proposal_id", "")).strip()
+    action_type = str(payload.get("action_type", "")).strip()
+    proposed_symbols = payload.get("proposed_symbols")
+    if not ID_RE.match(proposal_id):
+        raise ValueError("proposal_id 缺失或格式非法")
+    if action_type not in ALLOWED_PROPOSAL_ACTIONS:
+        raise ValueError(f"非法 action_type: {action_type}")
+    if not isinstance(proposed_symbols, list) or len(proposed_symbols) == 0:
+        raise ValueError("proposed_symbols 必须为非空数组")
+
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    if len(raw) > MAX_PROPOSAL_BODY_BYTES:
+        raise ValueError("提案体积超限 (>512KB)")
+
+    req = urllib.request.Request(
+        f"{N8N_BASE_URL}/webhook/wf10/universe-propose",
+        data=raw,
+        method="POST",
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=240) as resp:
+            body_txt = resp.read().decode("utf-8", errors="replace")
+            return resp.status, json.loads(body_txt) if body_txt.strip() else {"ok": True}
+    except urllib.error.HTTPError as exc:
+        err_txt = exc.read().decode("utf-8", errors="replace")
+        try:
+            return exc.code, json.loads(err_txt)
+        except Exception:
+            return exc.code, {"detail": err_txt or str(exc)}
+
+
 class BacktestHandler(BaseHTTPRequestHandler):
     server_version = "QuantBacktestService/1.0"
 
@@ -243,6 +460,36 @@ class BacktestHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"detail": str(exc)})
             return
 
+        if parsed.path == "/universe/catalog":
+            qs = urllib.parse.parse_qs(parsed.query)
+            refresh = qs.get("refresh", ["false"])[0].strip().lower() in {"1", "true", "yes"}
+            asset_classes = qs.get("asset_classes", ["FX,METAL,INDEX,ENERGY"])[0].strip()
+            try:
+                self._send_json(200, fetch_universe_catalog(refresh=refresh, asset_classes=asset_classes))
+            except Exception as exc:
+                self._send_json(400, {"detail": str(exc)})
+            return
+
+        if parsed.path == "/universe/is_snapshot":
+            qs = urllib.parse.parse_qs(parsed.query)
+            symbol = qs.get("symbol", [""])[0].strip()
+            timeframe = qs.get("timeframe", ["D1"])[0].strip()
+            count_raw = qs.get("count", ["500"])[0].strip()
+            try:
+                if not count_raw.isdigit():
+                    raise ValueError("count 必须为整数")
+                self._send_json(200, fetch_universe_is_snapshot(symbol, timeframe=timeframe, count=int(count_raw)))
+            except Exception as exc:
+                self._send_json(400, {"detail": str(exc)})
+            return
+
+        if parsed.path == "/universe/macro_context":
+            try:
+                self._send_json(200, fetch_macro_context())
+            except Exception as exc:
+                self._send_json(500, {"detail": str(exc)})
+            return
+
         self._send_json(404, {"detail": "Not found"})
 
     def do_POST(self) -> None:  # noqa: N802
@@ -251,6 +498,18 @@ class BacktestHandler(BaseHTTPRequestHandler):
             return
 
         parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/universe/propose":
+            try:
+                body = self._read_json_body()
+                code, res = forward_universe_proposal(body)
+                self._send_json(code, res)
+            except ValueError as exc:
+                self._send_json(400, {"detail": str(exc)})
+            except Exception as exc:
+                logger.exception("转发 WF-10 选标提案异常")
+                self._send_json(502, {"detail": str(exc)})
+            return
+
         try:
             body = self._read_json_body()
             symbol = str(body.get("symbol", "")).strip()
