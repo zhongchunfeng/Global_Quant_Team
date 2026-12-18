@@ -41,6 +41,9 @@ DEFAULT_DIAG_SYMBOLS = [
 ]
 IPC_ERROR_CODES = {-10001, -10004, -10005}
 SYMBOL_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
+ASSET_CLASSES_RE = re.compile(r"^[A-Z,]{0,64}$")
+VALID_ASSET_CLASSES = {"FX", "METAL", "INDEX", "ENERGY", "CRYPTO", "OTHER"}
+DEFAULT_CATALOG_ASSET_CLASSES = {"FX", "METAL", "INDEX", "ENERGY"}
 
 # --- 结构化日志 ---
 os.makedirs(LOG_DIR, exist_ok=True)
@@ -530,3 +533,123 @@ def read_rates(
         for r in rates
     ]
     return {"symbol": symbol, "timeframe": timeframe, "count": len(rows), "rates": rows}
+
+
+def infer_asset_class(symbol: str, path: str) -> str:
+    """结合 MT5 券商分组路径与品种前缀推断资产大类。"""
+    p = (path or "").lower()
+    s = (symbol or "").upper()
+    if any(k in p for k in ("crypto", "digital")) or any(
+        s.startswith(pfx) for pfx in ("BTC", "ETH", "SOL", "XRP", "LTC", "DOGE", "ADA", "BNB")
+    ):
+        return "CRYPTO"
+    if any(k in p for k in ("metal", "gold", "silver", "precious")) or any(
+        s.startswith(pfx) for pfx in ("XAU", "XAG", "XPT", "XPD", "GOLD", "SILVER")
+    ):
+        return "METAL"
+    if any(k in p for k in ("energ", "oil", "gas", "commodit")) or any(
+        s.startswith(pfx) for pfx in ("USO", "UKO", "USOIL", "UKOIL", "WTI", "BRENT", "XTI", "XBR", "NGAS", "XNG")
+    ):
+        return "ENERGY"
+    if any(k in p for k in ("indic", "index", "cash", "future")) or any(
+        s.startswith(pfx)
+        for pfx in (
+            "NAS100", "USTEC", "NDX", "US30", "DJ30", "SP500", "US500", "SPX",
+            "GER40", "DE40", "DAX", "UK100", "JPN225", "JP225", "HK50", "AUS200", "FRA40", "EU50",
+        )
+    ):
+        return "INDEX"
+    if any(k in p for k in ("forex", "fx", "major", "minor", "exotic", "cross")):
+        return "FX"
+    fx_ccys = ("USD", "EUR", "GBP", "JPY", "AUD", "NZD", "CAD", "CHF")
+    clean = re.sub(r"[^A-Z]", "", s)
+    if len(clean) >= 6 and clean[:3] in fx_ccys and clean[3:6] in fx_ccys:
+        return "FX"
+    return "OTHER"
+
+
+def build_symbols_catalog(asset_classes: set[str] | None = None) -> dict[str, Any]:
+    """只读扫描 MT5 可完整交易品种目录，供 NUC/Mac 动态选标模块使用。"""
+    ipc_broken, _term, err = _is_ipc_disconnected()
+    if ipc_broken:
+        rec = reconnect_guard.reconnect(reason="catalog_ipc_lost", force=False)
+        if not rec.get("reconnected"):
+            raise HTTPException(
+                status_code=503,
+                detail=f"MT5 IPC 已断开且自动重连失败: {rec.get('last_error', err)}",
+            )
+
+    raw_symbols = mt5.symbols_get()
+    if raw_symbols is None:
+        raise HTTPException(status_code=503, detail=f"读取 MT5 品种目录失败: {mt5.last_error()}")
+
+    allowed = asset_classes if asset_classes else DEFAULT_CATALOG_ASSET_CLASSES
+    full_mode = int(getattr(mt5, "SYMBOL_TRADE_MODE_FULL", 4))
+    rows: list[dict[str, Any]] = []
+    for sym in raw_symbols:
+        if int(getattr(sym, "trade_mode", -1)) != full_mode:
+            continue
+        name = str(getattr(sym, "name", "")).strip()
+        if not name or not SYMBOL_PATTERN.match(name):
+            continue
+        path = str(getattr(sym, "path", "") or "")
+        asset_cls = infer_asset_class(name, path)
+        if asset_cls not in allowed:
+            continue
+        tick = mt5.symbol_info_tick(name)
+        rows.append(
+            {
+                "symbol": name,
+                "description": str(getattr(sym, "description", "") or ""),
+                "path": path,
+                "inferred_asset_class": asset_cls,
+                "digits": int(getattr(sym, "digits", 2)),
+                "point": float(getattr(sym, "point", 0.01)),
+                "trade_contract_size": float(getattr(sym, "trade_contract_size", 1.0)),
+                "trade_tick_value": float(getattr(sym, "trade_tick_value", 0.01)),
+                "trade_tick_size": float(getattr(sym, "trade_tick_size", 0.01)),
+                "volume_min": float(getattr(sym, "volume_min", 0.01)),
+                "volume_max": float(getattr(sym, "volume_max", 100.0)),
+                "volume_step": float(getattr(sym, "volume_step", 0.01)),
+                "filling_mode": int(getattr(sym, "filling_mode", 2)),
+                "trade_stops_level": int(getattr(sym, "trade_stops_level", 0)),
+                "spread": int(getattr(sym, "spread", 0)),
+                "spread_float": bool(getattr(sym, "spread_float", True)),
+                "swap_long": float(getattr(sym, "swap_long", 0.0)),
+                "swap_short": float(getattr(sym, "swap_short", 0.0)),
+                "swap_mode": int(getattr(sym, "swap_mode", 0)),
+                "swap_rollover3days": int(getattr(sym, "swap_rollover3days", 3)),
+                "bid": float(tick.bid) if tick and getattr(tick, "bid", None) is not None else 0.0,
+                "ask": float(tick.ask) if tick and getattr(tick, "ask", None) is not None else 0.0,
+                "tick_time": int(tick.time) if tick and getattr(tick, "time", None) is not None else 0,
+            }
+        )
+
+    rows.sort(key=lambda r: (r["inferred_asset_class"], r["symbol"]))
+    return {
+        "count": len(rows),
+        "filtered_asset_classes": sorted(allowed),
+        "generated_at": int(time.time()),
+        "symbols": rows,
+    }
+
+
+@app.get("/symbols/catalog")
+def symbols_catalog(
+    asset_classes: str = Query(
+        default="FX,METAL,INDEX,ENERGY",
+        description="逗号分隔资产类白名单，可选 FX,METAL,INDEX,ENERGY,CRYPTO,OTHER",
+    ),
+    x_timestamp: str | None = Header(default=None),
+    x_signature: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """只读返回券商可交易品种目录与合约摩擦参数。"""
+    verify_hmac(b"", x_timestamp, x_signature)
+    cleaned = asset_classes.strip().upper()
+    if not ASSET_CLASSES_RE.match(cleaned):
+        raise HTTPException(status_code=400, detail="asset_classes 参数包含非法字符")
+    parsed_set = {c for c in cleaned.split(",") if c} if cleaned else set(DEFAULT_CATALOG_ASSET_CLASSES)
+    unknown = parsed_set - VALID_ASSET_CLASSES
+    if unknown:
+        raise HTTPException(status_code=400, detail=f"不支持的资产类: {sorted(unknown)}")
+    return build_symbols_catalog(parsed_set)

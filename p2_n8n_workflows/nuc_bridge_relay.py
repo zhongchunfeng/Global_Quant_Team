@@ -33,6 +33,7 @@ RELAY_AUTH_TOKEN = os.environ.get("RELAY_AUTH_TOKEN", "").strip()
 LOG_DIR = os.environ.get("RELAY_LOG_DIR", "/var/log/quant-bridge-relay")
 ALLOWED_TIMEFRAMES = {"M1", "M5", "M15", "H1", "H4", "D1"}
 SYMBOLS_QUERY_RE = re.compile(r"^[A-Za-z0-9._,-]{0,256}$")
+ASSET_CLASSES_RE = re.compile(r"^[A-Z,]{0,64}$")
 
 os.makedirs(LOG_DIR, exist_ok=True)
 logger = logging.getLogger("nuc_bridge_relay")
@@ -126,6 +127,16 @@ class RelayHandler(BaseHTTPRequestHandler):
                 return
             suffix = f"?{urllib.parse.urlencode({'symbols': symbols})}" if symbols else ""
             self._forward("GET", f"/diagnose{suffix}")
+            return
+
+        if parsed.path == "/symbols/catalog":
+            qs = urllib.parse.parse_qs(parsed.query)
+            asset_classes = qs.get("asset_classes", [""])[0].strip().upper()
+            if not ASSET_CLASSES_RE.match(asset_classes):
+                self._send_json(400, {"detail": "Invalid asset_classes query parameter"})
+                return
+            suffix = f"?{urllib.parse.urlencode({'asset_classes': asset_classes})}" if asset_classes else ""
+            self._forward("GET", f"/symbols/catalog{suffix}")
             return
 
         self._send_json(403, {"detail": "Path not allowed in P2 read-only relay"})
