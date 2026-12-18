@@ -395,7 +395,7 @@
               <div class="form-group">
                 <label class="form-label">测试目标节点</label>
                 <select class="select" id="smoke-target">
-                  <option value="mac_omlx">Mac 算力 (Qwen4-35B-A3B-4bit)</option>
+                  <option value="mac_omlx">Mac 研究/编码网关 (gemini-4-neon / oMLX)</option>
                   <option value="validator">NUC validator (deepseek-reasoner)</option>
                   <option value="risk">NUC risk (deepseek-reasoner)</option>
                   <option value="pm">NUC pm (deepseek-chat)</option>
@@ -470,8 +470,8 @@
 
           <div class="form-row" style="align-items:flex-end;">
             <div class="form-group">
-              <label class="form-label">诊断校验品种（逗号分隔）</label>
-              <input type="text" class="input mono" id="hk-diag-symbols" value="XAUUSD-ECN,NAS100." />
+              <label class="form-label">诊断校验品种（留空自动读取 symbol_registry 活跃池）</label>
+              <input type="text" class="input mono" id="hk-diag-symbols" value="" placeholder="留空自动读取活跃池，或手动填逗号分隔品种" />
             </div>
             <div class="form-group" style="display:flex;align-items:center;padding-bottom:8px;">
               <label class="checkbox-row">

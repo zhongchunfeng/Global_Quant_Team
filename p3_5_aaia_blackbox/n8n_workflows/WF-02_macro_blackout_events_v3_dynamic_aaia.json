@@ -1,0 +1,178 @@
+{
+  "name": "WF-02_macro宏观禁交易事件表_v3动态标的AAIA版",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "30 7 * * *"
+            }
+          ]
+        }
+      },
+      "id": "wf02-schedule",
+      "name": "每日0730触发",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [120, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT coalesce(json_agg(json_build_object('symbol', symbol, 'asset_class', asset_class, 'blackout_tags', blackout_tags) ORDER BY symbol), '[]'::json) AS active_targets FROM symbol_registry WHERE ingest_enabled = true AND status <> 'disabled';",
+        "options": {}
+      },
+      "id": "wf02-read-registry",
+      "name": "从symbol_registry读取活跃品种与黑名单标签",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [320, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const now = new Date();\nconst utcIso = now.toISOString();\nconst cstDate = new Date(now.getTime() + 8 * 3600 * 1000).toISOString().slice(0, 10);\nconst traceId = `wf02_${utcIso.replace(/[-:TZ.]/g, '').slice(0, 17)}`;\nconst rows = Array.isArray($json.active_targets) && $json.active_targets.length > 0\n  ? $json.active_targets\n  : [\n      { symbol: 'XAUUSD-ECN', asset_class: 'METAL', blackout_tags: ['USD_MACRO', 'DAILY_ROLLOVER'] },\n      { symbol: 'NAS100.', asset_class: 'INDEX', blackout_tags: ['USD_MACRO', 'US_OPEN'] }\n    ];\nconst symbolList = rows.map(r => r.symbol).join('、');\nconst targetSpecText = rows.map(r => `${r.symbol}(${r.asset_class}, tags=${(r.blackout_tags || []).join('|')})`).join('; ');\nconst promptText = `当前UTC时间是 ${utcIso}。严禁调用任何工具、终端命令或网页搜索，直接作答。请基于以下动态活跃标的及其宏观事件标签，列出未来24小时内高危财经事件禁交易时间窗（涵盖对应标签涉及的美国CPI/PPI/非农/FOMC、欧央/日央/英央决议、EIA原油库存、美股开盘异常事件等）：\\n活跃标的清单：${targetSpecText}\\n严格只输出纯JSON数组（不要Markdown代码块），每个元素必须包含字段：symbol（必须精确取自 ${symbolList}）、event_name、impact（HIGH 或 MEDIUM）、start_ts（ISO8601 UTC）、end_ts（ISO8601 UTC）。若未来24小时无中高危事件，严格返回 []。`;\nreturn [{\n  json: {\n    trace_id: traceId,\n    report_date: cstDate,\n    utc_now: utcIso,\n    started_at_ms: Date.now(),\n    active_targets: rows,\n    prompt_text: promptText,\n    request_body: {\n      model: 'macro',\n      temperature: 0.1,\n      messages: [{ role: 'user', content: promptText }]\n    }\n  }\n}];"
+      },
+      "id": "wf02-prep",
+      "name": "准备动态宏观查询与trace_id",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [540, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.docker.internal:8648/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.request_body) }}",
+        "options": {
+          "timeout": 90000
+        }
+      },
+      "id": "wf02-call-macro",
+      "name": "调用macro生成禁交易表",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [760, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const resp = $json || {};\nconst prep = $('准备动态宏观查询与trace_id').first().json || {};\nconst allowedSymbols = new Set((prep.active_targets || []).map(r => String(r.symbol)));\nconst toHex = (s) => Array.from(new TextEncoder().encode(s), b => b.toString(16).padStart(2, '0')).join('');\nconst msg = resp?.choices?.[0]?.message || {};\nconst raw = String(msg.content || '[]');\nconst cleaned = raw.replace(/```json\\s*/gi, '').replace(/```/g, '').trim();\nlet events = [];\ntry {\n  const parsed = JSON.parse(cleaned);\n  if (Array.isArray(parsed)) events = parsed;\n} catch (e) {\n  throw new Error('macro 返回非合法 JSON: ' + raw.slice(0, 300));\n}\nconst valid = [];\nconst invalidEvents = [];\nfor (const ev of events) {\n  if (!ev.symbol || !ev.event_name || !ev.start_ts || !ev.end_ts) {\n    invalidEvents.push({ reason: 'missing_fields', raw: ev });\n    continue;\n  }\n  const sym = String(ev.symbol).trim();\n  if (allowedSymbols.size > 0 && !allowedSymbols.has(sym)) {\n    invalidEvents.push({ reason: 'symbol_not_in_active_pool', symbol: sym });\n    continue;\n  }\n  const startMs = Date.parse(String(ev.start_ts));\n  const endMs = Date.parse(String(ev.end_ts));\n  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {\n    invalidEvents.push({ reason: 'invalid_time_range', symbol: sym, start_ts: ev.start_ts, end_ts: ev.end_ts });\n    continue;\n  }\n  const impact = ev.impact === 'HIGH' ? 'HIGH' : 'MEDIUM';\n  const slug = String(ev.event_name).toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 24);\n  const event_id = `${sym}_${ev.start_ts}_${slug}`;\n  const rowObj = {\n    event_id,\n    symbol: sym,\n    event_name: String(ev.event_name),\n    impact,\n    start_ts: new Date(startMs).toISOString(),\n    end_ts: new Date(endMs).toISOString(),\n    source_agent: 'macro'\n  };\n  valid.push({\n    json: {\n      ...rowObj,\n      event_hex: toHex(JSON.stringify(rowObj)),\n      invalid_dropped_count: invalidEvents.length\n    }\n  });\n}\nif (valid.length === 0) {\n  return [{ json: { empty: true, raw_count: 0, invalid_dropped_count: invalidEvents.length, invalid_events: invalidEvents, summary: '未来24小时活跃标的池无中高危宏观禁交易事件。' } }];\n}\nreturn valid;"
+      },
+      "id": "wf02-parse",
+      "name": "解析与校验事件JSON",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [980, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "has-events",
+              "leftValue": "={{ $json.empty }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "notEquals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "wf02-if-events",
+      "name": "是否有禁交易事件",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1200, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO blackout_events (event_id, symbol, event_name, impact, start_ts, end_ts, source_agent)\nSELECT x.event_id, x.symbol, x.event_name, x.impact, x.start_ts::timestamptz, x.end_ts::timestamptz, x.source_agent\nFROM jsonb_to_record(convert_from(decode($1, 'hex'), 'UTF8')::jsonb) AS x(\n  event_id TEXT, symbol TEXT, event_name TEXT, impact TEXT, start_ts TEXT, end_ts TEXT, source_agent TEXT\n)\nON CONFLICT (event_id) DO UPDATE SET\n  impact = EXCLUDED.impact,\n  end_ts = EXCLUDED.end_ts;",
+        "options": {
+          "queryReplacement": "={{ $json.event_hex }}"
+        }
+      },
+      "id": "wf02-pg-upsert",
+      "name": "写入blackout_events",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1440, 200],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const MAX_CHARS = 65536;\nconst prep = $('准备动态宏观查询与trace_id').first().json || {};\nconst resp = $('调用macro生成禁交易表').first().json || {};\nconst parsedItems = $('解析与校验事件JSON').all().map(i => i.json);\nconst msg = resp?.choices?.[0]?.message || {};\nconst redact = (s) => String(s || '')\n  .replace(/Bearer\\s+[A-Za-z0-9._\\-]{8,}/gi, 'Bearer [REDACTED]')\n  .replace(/sk-[A-Za-z0-9_\\-]{12,}/g, 'sk-[REDACTED]');\nconst clip = (s) => { const c = redact(s); return c.length <= MAX_CHARS ? c : (c.slice(0, MAX_CHARS) + '\\n...[TRUNCATED]'); };\nconst toHex = (s) => Array.from(new TextEncoder().encode(s), b => b.toString(16).padStart(2, '0')).join('');\n\nconst lines = parsedItems.map(d => d.empty ? d.summary : `- [${d.impact}] ${d.symbol} | ${d.event_name} (${d.start_ts} ~ ${d.end_ts})`);\nconst unique = [...new Set(lines)];\nconst validEvents = parsedItems.filter(d => !d.empty);\nconst traceId = prep.trace_id || (`wf02_${Date.now()}`);\nconst reportDate = prep.report_date || new Date().toISOString().slice(0, 10);\nconst latencyMs = prep.started_at_ms ? Math.max(0, Date.now() - Number(prep.started_at_ms)) : null;\nconst text = `📅 [WF-02 v3 动态宏观禁交易日历] (Trace: ${traceId})\\n` + unique.join('\\n');\n\nconst decisionRecord = [{\n  trace_id: traceId,\n  workflow_id: 'WF-02',\n  ref_id: `macro_${reportDate}`,\n  actor: 'macro',\n  defense_line: 'L1_RESEARCH',\n  evidence_tier: 'TIER_4_AGENT_REPORT',\n  model_provider: 'google-gemini',\n  model_id: (!resp.model || resp.model === 'macro') ? 'gemini-3.8-flash' : String(resp.model),\n  temperature: 0.1,\n  latency_ms: latencyMs,\n  token_usage: (resp && typeof resp.usage === 'object' && resp.usage) ? resp.usage : {},\n  input_snapshot: {\n    utc_now: prep.utc_now,\n    report_date: reportDate,\n    active_targets: prep.active_targets || [],\n    prompt: prep.prompt_text\n  },\n  reasoning_text: clip(msg.reasoning_content || msg.reasoning || ''),\n  output_text: clip(msg.content || ''),\n  verdict: {\n    event_count: validEvents.length,\n    events: validEvents\n  },\n  veto_flag: null,\n  hitl_required: false,\n  hitl_status: 'not_required'\n}];\n\nconst auditPayload = { trace_id: traceId, active_symbols: (prep.active_targets || []).map(r => r.symbol), event_count: validEvents.length, message: text };\nreturn [{\n  json: {\n    trace_id: traceId,\n    text,\n    decision_hex: toHex(JSON.stringify(decisionRecord)),\n    audit_hex: toHex(JSON.stringify(auditPayload))\n  }\n}];"
+      },
+      "id": "wf02-format-msg",
+      "name": "汇总飞书消息并封装黑匣子",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1680, 300]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO agent_decision_log (\n  trace_id, workflow_id, ref_id, actor, defense_line, evidence_tier,\n  model_provider, model_id, temperature, latency_ms, token_usage,\n  input_snapshot, reasoning_text, output_text,\n  verdict, veto_flag, hitl_required, hitl_status\n)\nSELECT\n  x.trace_id, x.workflow_id, x.ref_id, x.actor, x.defense_line, x.evidence_tier,\n  coalesce(x.model_provider, 'unknown'), coalesce(x.model_id, 'unknown'),\n  x.temperature, x.latency_ms, coalesce(x.token_usage, '{}'::jsonb),\n  coalesce(x.input_snapshot, '{}'::jsonb), coalesce(x.reasoning_text, ''), coalesce(x.output_text, ''),\n  coalesce(x.verdict, '{}'::jsonb), x.veto_flag, coalesce(x.hitl_required, false), coalesce(x.hitl_status, 'not_required')\nFROM jsonb_to_recordset(convert_from(decode($1, 'hex'), 'UTF8')::jsonb) AS x(\n  trace_id TEXT, workflow_id TEXT, ref_id TEXT, actor TEXT, defense_line TEXT, evidence_tier TEXT,\n  model_provider TEXT, model_id TEXT, temperature NUMERIC, latency_ms INT, token_usage JSONB,\n  input_snapshot JSONB, reasoning_text TEXT, output_text TEXT,\n  verdict JSONB, veto_flag BOOLEAN, hitl_required BOOLEAN, hitl_status TEXT\n);\n\nINSERT INTO audit_log (actor, action, detail)\nVALUES ('macro', 'WF-02_BLACKOUT_SYNC', convert_from(decode($2, 'hex'), 'UTF8')::jsonb);",
+        "options": {
+          "queryReplacement": "={{ $json.decision_hex }},={{ $json.audit_hex }}"
+        }
+      },
+      "id": "wf02-audit",
+      "name": "写入audit_log与黑匣子",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1920, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://open.feishu.cn/open-apis/bot/v2/hook/REPLACE_WITH_YOUR_FEISHU_WEBHOOK",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ msg_type: \"text\", content: { text: $('汇总飞书消息并封装黑匣子').first().json.text } }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "wf02-feishu",
+      "name": "推送飞书宏观日历",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2160, 300]
+    }
+  ],
+  "connections": {
+    "每日0730触发": { "main": [[{ "node": "从symbol_registry读取活跃品种与黑名单标签", "type": "main", "index": 0 }]] },
+    "从symbol_registry读取活跃品种与黑名单标签": { "main": [[{ "node": "准备动态宏观查询与trace_id", "type": "main", "index": 0 }]] },
+    "准备动态宏观查询与trace_id": { "main": [[{ "node": "调用macro生成禁交易表", "type": "main", "index": 0 }]] },
+    "调用macro生成禁交易表": { "main": [[{ "node": "解析与校验事件JSON", "type": "main", "index": 0 }]] },
+    "解析与校验事件JSON": { "main": [[{ "node": "是否有禁交易事件", "type": "main", "index": 0 }]] },
+    "是否有禁交易事件": {
+      "main": [
+        [{ "node": "写入blackout_events", "type": "main", "index": 0 }],
+        [{ "node": "汇总飞书消息并封装黑匣子", "type": "main", "index": 0 }]
+      ]
+    },
+    "写入blackout_events": { "main": [[{ "node": "汇总飞书消息并封装黑匣子", "type": "main", "index": 0 }]] },
+    "汇总飞书消息并封装黑匣子": { "main": [[{ "node": "写入audit_log与黑匣子", "type": "main", "index": 0 }]] },
+    "写入audit_log与黑匣子": { "main": [[{ "node": "推送飞书宏观日历", "type": "main", "index": 0 }]] }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Shanghai"
+  }
+}

@@ -321,3 +321,22 @@ def record_ops_audit_log(
     SELECT json_build_object('id', id, 'ts', ts)::text FROM ins;
     """
     return run_psql_json(settings, sql)
+
+
+def fetch_active_symbols(settings: Settings) -> list[str]:
+    """从 symbol_registry 动态读取当前活跃品种清单；数据库不可达时安全回退默认双品种。"""
+    fallback = ["XAUUSD-ECN", "NAS100."]
+    sql = """
+    SELECT coalesce(json_agg(symbol ORDER BY symbol), '[]'::json)::text
+    FROM symbol_registry
+    WHERE ingest_enabled = true AND status <> 'disabled';
+    """
+    try:
+        rows = run_psql_json(settings, sql)
+        if isinstance(rows, list):
+            cleaned = [str(s).strip() for s in rows if str(s).strip()]
+            if cleaned:
+                return cleaned
+    except Exception:
+        pass
+    return fallback

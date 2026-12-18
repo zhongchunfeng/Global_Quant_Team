@@ -1,25 +1,55 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# P0: Mac (M5 Pro + oMLX) 3 个 Hermes Profile 幂等初始化与配置脚本 (v2)
+# Mac 研究面 (M5 Pro) 3 个 Hermes Profile 幂等配置脚本 (v3 · 保护 Google OAuth + 动态标的池)
+# 关键安全原则：
+#   1. researcher / constructor 现网采用 Google OAuth + gemini-4-neon，本脚本严禁覆写破坏已有 OAuth provider/凭据；
+#      仅非破坏性更新 SOUL.md 与 API Server 监听参数（如需全新登录请在交互终端运行 `hermes auth`）。
+#   2. quantdev 涉及策略源码，默认保留本地 oMLX 配置（仅在设置 CONFIGURE_QUANTDEV_OMLX=1 时更新其 model 段）。
 # 使用前请确认：
-#   export OMLX_BASE_URL="http://127.0.0.1:8888/v1"
-#   export OMLX_API_KEY="你的oMLX_API_Key"
-#   export MAC_TAILSCALE_IP="100.x.y.z"               # Tailscale IP（或局域网 IP）
+#   export MAC_TAILSCALE_IP="100.91.179.27"
+#   可选：export CONFIGURE_QUANTDEV_OMLX=1 OMLX_BASE_URL="http://127.0.0.1:8888/v1" OMLX_API_KEY="..."
 
-: "${OMLX_BASE_URL:=http://127.0.0.1:8888/v1}"
-: "${OMLX_API_KEY:?请先 export OMLX_API_KEY=你的oMLX_API_Key}"
 : "${MAC_TAILSCALE_IP:?请先 export MAC_TAILSCALE_IP=你的Mac的Tailscale_IP}"
+: "${OMLX_BASE_URL:=http://127.0.0.1:8888/v1}"
+: "${OMLX_API_KEY:=}"
+: "${CONFIGURE_QUANTDEV_OMLX:=0}"
 
 HERMES_PROFILES_DIR="${HOME}/.hermes/profiles"
 
+# 格式: "profile|provider_mode|model_id|port"
 PROFILES=(
-  "researcher|Qwen4-35B-A3B-4bit|8651"
-  "constructor|Qwen4-35B-A3B-4bit|8652"
-  "quantdev|Qwen4-35B-A3B-4bit|8653"
+  "researcher|google-oauth|gemini-4-neon|8651"
+  "constructor|google-oauth|gemini-4-neon|8652"
+  "quantdev|omlx-local|Qwen4-35B-A3B-4bit|8653"
 )
 
-update_config_yaml() {
+upsert_env_kv() {
+  local env_file="$1"
+  local key="$2"
+  local val="$3"
+  python3 - "$env_file" "$key" "$val" <<'PYEOF'
+import sys
+from pathlib import Path
+
+env_path = Path(sys.argv[1])
+key, val = sys.argv[2], sys.argv[3]
+lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
+out: list[str] = []
+replaced = False
+for line in lines:
+    if line.startswith(f"{key}="):
+        out.append(f"{key}={val}")
+        replaced = True
+    else:
+        out.append(line)
+if not replaced:
+    out.append(f"{key}={val}")
+env_path.write_text("\n".join(out) + "\n", encoding="utf-8")
+PYEOF
+}
+
+update_quantdev_omlx_yaml() {
   local cfg_file="$1"
   local model="$2"
   local base_url="$3"
@@ -63,8 +93,8 @@ PYEOF
 }
 
 for entry in "${PROFILES[@]}"; do
-  IFS='|' read -r name model port <<< "${entry}"
-  echo "=== 配置 Mac Profile: ${name} (${model} @ ${MAC_TAILSCALE_IP}:${port}) ==="
+  IFS='|' read -r name provider_mode model port <<< "${entry}"
+  echo "=== 配置 Mac Profile: ${name} (${provider_mode} / ${model} @ ${MAC_TAILSCALE_IP}:${port}) ==="
 
   if hermes profile list | grep -qw "${name}"; then
     echo "  [exists] profile ${name}"
@@ -80,16 +110,18 @@ for entry in "${PROFILES[@]}"; do
     researcher)
       cat > "${soul_file}" <<'EOF'
 # 角色：量化研究员 (Alpha Researcher)
-专注于 XAUUSD-ECN 与 NAS100 策略研究。
+围绕 `symbol_registry` 动态活跃研究池与全市场低摩擦候选池开展标的物选择与策略研究。
 硬性约束：
-1. 假设先行，再看数据；回测必须包含点差、滑点与隔夜利息（周三三倍）。
-2. 严禁触碰 OOS 样本外数据；如实记录尝试变体次数用于多重检验校正。
+1. 标的物筛选以确定性成本/粒度/掉期/相关性硬指标为先，严禁凭空推荐券商不可交易或高摩擦合约。
+2. 假设先行，再看数据；回测必须包含点差、滑点与隔夜利息（周三三倍）。
+3. 严禁触碰 OOS 样本外数据；如实记录尝试变体次数用于多重检验校正。
 EOF
       ;;
     constructor)
       cat > "${soul_file}" <<'EOF'
 # 角色：组合构建与优化师 (Portfolio Constructor)
-负责多信号正交化、双品种相关性与风险敞口控制。单策略最大回撤与流动性约束不可擅自放宽。
+负责围绕 `symbol_registry` 动态活跃池进行跨资产相关性控制、亚欧美时段互补与风险预算分配。
+硬性约束：严控活跃池容量上限（<= 12 品种）与同源宏观共振，单策略最大回撤与流动性约束不可擅自放宽。
 EOF
       ;;
     quantdev)
@@ -100,7 +132,7 @@ EOF
 EOF
       ;;
   esac
-  echo "  [ok] 已写入 ${soul_file}"
+  echo "  [ok] 已更新 ${soul_file}"
 
   env_file="${pdir}/.env"
   existing_key=""
@@ -109,20 +141,28 @@ EOF
   fi
   api_key="${existing_key:-$(openssl rand -hex 24)}"
 
-  cat > "${env_file}" <<EOF
-OPENAI_API_KEY=${OMLX_API_KEY}
-OPENAI_BASE_URL=${OMLX_BASE_URL}
-API_SERVER_ENABLED=true
-API_SERVER_HOST=${MAC_TAILSCALE_IP}
-API_SERVER_PORT=${port}
-API_SERVER_KEY=${api_key}
-API_SERVER_MODEL_NAME=${name}
-EOF
-  chmod 600 "${env_file}"
-  echo "  [ok] 已写入 ${env_file} (权限 600)"
+  # 非破坏性更新 API Server 参数，绝不清空既有 Google OAuth 或自定义环境变量
+  upsert_env_kv "${env_file}" "API_SERVER_ENABLED" "true"
+  upsert_env_kv "${env_file}" "API_SERVER_HOST" "${MAC_TAILSCALE_IP}"
+  upsert_env_kv "${env_file}" "API_SERVER_PORT" "${port}"
+  upsert_env_kv "${env_file}" "API_SERVER_KEY" "${api_key}"
+  upsert_env_kv "${env_file}" "API_SERVER_MODEL_NAME" "${name}"
 
-  update_config_yaml "${pdir}/config.yaml" "${model}" "${OMLX_BASE_URL}"
-  echo "  [ok] 已更新 ${pdir}/config.yaml"
+  if [[ "${provider_mode}" == "google-oauth" ]]; then
+    echo "  [preserve] 保留 ${pdir}/config.yaml 现有 Google OAuth 配置（预期模型: ${model}），未覆写 provider/凭据"
+  elif [[ "${name}" == "quantdev" && "${CONFIGURE_QUANTDEV_OMLX}" == "1" ]]; then
+    if [[ -n "${OMLX_API_KEY}" ]]; then
+      upsert_env_kv "${env_file}" "OPENAI_API_KEY" "${OMLX_API_KEY}"
+      upsert_env_kv "${env_file}" "OPENAI_BASE_URL" "${OMLX_BASE_URL}"
+    fi
+    update_quantdev_omlx_yaml "${pdir}/config.yaml" "${model}" "${OMLX_BASE_URL}"
+    echo "  [ok] 已更新 quantdev 本地 oMLX 配置 (${model})"
+  else
+    echo "  [skip] quantdev 未启用 CONFIGURE_QUANTDEV_OMLX=1，保留现有 config.yaml"
+  fi
+
+  chmod 600 "${env_file}"
+  echo "  [ok] 已保护 ${env_file} (权限 600)"
 done
 
-echo "✅ Mac 3 个研究 Profile 配置完成。"
+echo "✅ Mac 3 个研究 Profile 配置完成（Google OAuth 凭据零破坏）。"
