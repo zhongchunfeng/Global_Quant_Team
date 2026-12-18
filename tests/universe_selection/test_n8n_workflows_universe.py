@@ -50,6 +50,36 @@ class TestUniverseN8nWorkflows(unittest.TestCase):
         self.assertNotRegex(raw, r"open\.feishu\.cn/open-apis/bot/v2/hook/[0-9a-f-]{16,}")
         self.assertNotRegex(raw, r"\bsk-[A-Za-z0-9_-]{16,}")
 
+    def test_wf01_v3_merges_dynamic_symbol_registry_and_selfheal(self) -> None:
+        wf01_v3 = REPO_ROOT / "p2_n8n_workflows" / "WF-01_market_bars_ingest_v3_dynamic_selfheal.json"
+        self.assertTrue(wf01_v3.exists(), f"缺少 WF-01 v3: {wf01_v3}")
+        raw = wf01_v3.read_text(encoding="utf-8")
+        wf = json.loads(raw)
+        nodes = wf.get("nodes") or []
+        self.assertIn("symbol_registry", raw)
+        self.assertIn("/diagnose", raw)
+        self.assertIn("/admin/reconnect-mt5", raw)
+        self.assertNotIn("构造双品种双周期任务", raw)
+        self.assertGreaterEqual(len(nodes), 11)
+
+    def test_wf02_v3_dynamically_reads_symbol_registry_and_blackout_tags(self) -> None:
+        wf02_v3 = REPO_ROOT / "p3_5_aaia_blackbox" / "n8n_workflows" / "WF-02_macro_blackout_events_v3_dynamic_aaia.json"
+        self.assertTrue(wf02_v3.exists(), f"缺少 WF-02 v3: {wf02_v3}")
+        raw = wf02_v3.read_text(encoding="utf-8")
+        _wf = json.loads(raw)
+        self.assertIn("symbol_registry", raw)
+        self.assertIn("blackout_tags", raw)
+        self.assertIn("agent_decision_log", raw)
+        self.assertNotIn("针对 XAUUSD-ECN 与 NAS100. 的高危财经事件", raw)
+
+    def test_wf09_resolves_mac_gemini_neon_and_blocks_alias_pollution(self) -> None:
+        wf09 = REPO_ROOT / "p3_5_aaia_blackbox" / "n8n_workflows" / "WF-09_mac_queue_dispatcher_v2_aaia.json"
+        raw = wf09.read_text(encoding="utf-8")
+        _wf = json.loads(raw)
+        self.assertIn("google-oauth", raw)
+        self.assertIn("gemini-4-neon", raw)
+        self.assertNotIn("model_provider: 'omlx-local'", raw)
+
 
 if __name__ == "__main__":
     unittest.main()

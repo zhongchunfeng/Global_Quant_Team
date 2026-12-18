@@ -28,9 +28,9 @@ HERMES_AGENTS: tuple[HermesAgentSpec, ...] = (
     HermesAgentSpec("cio-advisor", "NUC", "NUC_HERMES_HOST", "host.docker.internal", 8647, "投委顾问", "HITL_ADVISORY", "gemini-4-carbon"),
     HermesAgentSpec("macro", "NUC", "NUC_HERMES_HOST", "host.docker.internal", 8648, "宏观禁交", "L1_RESEARCH", "deepseek-chat"),
     HermesAgentSpec("sre", "NUC", "NUC_HERMES_HOST", "host.docker.internal", 8649, "运维值守", "OPS_EXEC", "deepseek-chat"),
-    # Mac M5 Pro 本地算力面 (3 席)
-    HermesAgentSpec("researcher", "MAC", "MAC_HERMES_HOST", "100.91.179.27", 8651, "一防策略研究", "L1_RESEARCH", "Qwen4-35B-A3B-4bit"),
-    HermesAgentSpec("constructor", "MAC", "MAC_HERMES_HOST", "100.91.179.27", 8652, "一防组合构建", "L1_RESEARCH", "Qwen4-35B-A3B-4bit"),
+    # Mac M5 Pro 研究算力面 (3 席：researcher/constructor 走 Google OAuth gemini-4-neon，quantdev 默认本地 oMLX)
+    HermesAgentSpec("researcher", "MAC", "MAC_HERMES_HOST", "100.91.179.27", 8651, "一防策略研究", "L1_RESEARCH", "gemini-4-neon (Google OAuth)"),
+    HermesAgentSpec("constructor", "MAC", "MAC_HERMES_HOST", "100.91.179.27", 8652, "一防组合构建", "L1_RESEARCH", "gemini-4-neon (Google OAuth)"),
     HermesAgentSpec("quantdev", "MAC", "MAC_HERMES_HOST", "100.91.179.27", 8653, "一防策略编码", "L1_RESEARCH", "Qwen4-35B-A3B-4bit"),
 )
 

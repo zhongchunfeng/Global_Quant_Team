@@ -26,11 +26,11 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from config import HERMES_AGENTS, Settings, get_settings
-from db_client import enqueue_wf09_job, fetch_n8n_and_strategies, fetch_overview_daily, record_ops_audit_log
+from db_client import enqueue_wf09_job, fetch_active_symbols, fetch_n8n_and_strategies, fetch_overview_daily, record_ops_audit_log
 from job_runner import JobManager, redact_line
 
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,80}$")
-SAFE_SYMBOLS_RE = re.compile(r"^[A-Za-z0-9_.,\-]{1,128}$")
+SAFE_SYMBOLS_RE = re.compile(r"^[A-Za-z0-9_.,\-]{1,256}$")
 SAFE_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -92,11 +92,11 @@ class Wf09EnqueueReq(BaseModel):
 
 
 class HkDiagnoseReq(BaseModel):
-    symbols: str = Field(default="XAUUSD-ECN,NAS100.", max_length=128)
+    symbols: str = Field(default="", max_length=256)
 
 
 class HkHealReq(BaseModel):
-    symbols: str = Field(default="XAUUSD-ECN,NAS100.", max_length=128)
+    symbols: str = Field(default="", max_length=256)
     force: bool = False
     reason: str = Field(default="web_console_manual_heal", max_length=64)
 
@@ -338,7 +338,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/jobs/hk_diagnose")
     async def run_hk_diagnose(body: HkDiagnoseReq, user: str = Depends(require_auth)) -> dict[str, Any]:
         script = cfg.resolve_script("p1_hk_bridge/03_hk_mt5_diagnose_and_heal.py")
-        syms = body.symbols.strip() or "XAUUSD-ECN,NAS100."
+        syms = body.symbols.strip() or ",".join(await asyncio.to_thread(fetch_active_symbols, cfg))
         if not SAFE_SYMBOLS_RE.match(syms):
             raise HTTPException(status_code=400, detail="symbols 包含非法字符")
         if not (os.environ.get("RELAY_AUTH_TOKEN") or os.environ.get("BRIDGE_HMAC_SECRET")):
@@ -374,7 +374,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/jobs/hk_heal")
     async def run_hk_heal(body: HkHealReq, user: str = Depends(require_auth)) -> dict[str, Any]:
         script = cfg.resolve_script("p1_hk_bridge/03_hk_mt5_diagnose_and_heal.py")
-        syms = body.symbols.strip() or "XAUUSD-ECN,NAS100."
+        syms = body.symbols.strip() or ",".join(await asyncio.to_thread(fetch_active_symbols, cfg))
         if not SAFE_SYMBOLS_RE.match(syms):
             raise HTTPException(status_code=400, detail="symbols 包含非法字符")
         if not (os.environ.get("RELAY_AUTH_TOKEN") or os.environ.get("BRIDGE_HMAC_SECRET")):
