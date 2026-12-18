@@ -65,6 +65,13 @@ class TestDecouplingAndSupplyChain(unittest.TestCase):
             sys.modules.pop("config", None)
             sys.path[:] = old_path
 
+    def test_web_console_frontend_does_not_force_hardcoded_two_symbols_on_empty_input(self) -> None:
+        app_js = (WEB_APP_DIR / "static" / "app.js").read_text(encoding="utf-8")
+        index_html = (WEB_APP_DIR / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertNotIn('|| "XAUUSD-ECN,NAS100."', app_js)
+        self.assertNotIn('value="XAUUSD-ECN,NAS100."', index_html)
+        self.assertNotIn("Mac 算力 (Qwen4-35B-A3B-4bit)", index_html)
+
 
 if __name__ == "__main__":
     unittest.main()

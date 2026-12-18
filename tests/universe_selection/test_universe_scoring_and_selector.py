@@ -195,6 +195,33 @@ class TestUniverseScoringAndSelector(unittest.TestCase):
         cleaned = sel.sanitize_proposed_symbols(raw_items, allowed_onboard=shortlist_set, active_symbols={"XAUUSD-ECN"}, max_new=4, pool_cap_remaining=10)
         self.assertEqual([x["symbol"] for x in cleaned], ["EURUSD-ECN"])
 
+    def test_tick_time_zero_rejected_as_stale_and_prefilter_drops_stale(self) -> None:
+        import mac_universe_selector as sel
+        import universe_scoring as us
+
+        now_ts = 1797000000
+        good_closes = [1.10 + 0.001 * i for i in range(150)]
+        stale_zero = {
+            "symbol": "ZERO_TICK",
+            "inferred_asset_class": "FX",
+            "point": 0.00001,
+            "trade_tick_value": 1.0,
+            "trade_tick_size": 0.00001,
+            "volume_min": 0.01,
+            "spread": 5,
+            "bid": 1.1,
+            "ask": 1.10005,
+            "tick_time": 0,
+        }
+        out = us.score_universe_candidates([stale_zero], {"ZERO_TICK": _make_bars(good_closes)}, active_symbols=[], now_ts=now_ts)
+        self.assertEqual(len(out["shortlist"]), 0)
+        self.assertIn("STALE_QUOTE", out["rejected"][0]["reason"])
+
+        pre = sel._pre_filter_catalog_for_snapshot([stale_zero], active_set=set(), limit=25, now_ts=now_ts)
+        self.assertEqual(pre, [])
+        self.assertEqual(sel.derive_action_type([{"action": "retire"}]), "retire")
+        self.assertEqual(sel.derive_action_type([{"action": "onboard"}, {"action": "retire"}]), "rebalance_pool")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -626,13 +626,14 @@
     });
     $("btn-run-hk-diagnose").addEventListener("click", () => {
       triggerJob("/api/jobs/hk_diagnose", {
-        symbols: ($("hk-diag-symbols").value || "XAUUSD-ECN,NAS100.").trim(),
+        symbols: ($("hk-diag-symbols").value || "").trim(),
       });
     });
     $("btn-run-hk-heal").addEventListener("click", () => {
-      const syms = ($("hk-diag-symbols").value || "XAUUSD-ECN,NAS100.").trim();
+      const syms = ($("hk-diag-symbols").value || "").trim();
+      const symsDisplay = syms || "自动读取 symbol_registry 活跃池";
       const force = Boolean($("hk-heal-force").checked);
-      if (!confirm(`确认向 HK 执行桥发起受控 MT5 IPC 重连并复检吗？\n校验品种：${syms}\n（仅重连 MT5 IPC，绝不触碰 Frozen 锁仓保护，本次操作将写入审计日志）`)) {
+      if (!confirm(`确认向 HK 执行桥发起受控 MT5 IPC 重连并复检吗？\n校验品种：${symsDisplay}\n（仅重连 MT5 IPC，绝不触碰 Frozen 锁仓保护，本次操作将写入审计日志）`)) {
         return;
       }
       triggerJob("/api/jobs/hk_heal", {

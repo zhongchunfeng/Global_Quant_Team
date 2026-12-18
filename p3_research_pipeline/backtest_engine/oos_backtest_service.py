@@ -41,11 +41,13 @@ LOG_DIR = os.environ.get("BACKTEST_LOG_DIR", "/var/log/quant-backtest")
 RELAY_BASE_URL = os.environ.get("RELAY_BASE_URL", "http://172.17.0.1:8701").rstrip("/")
 RELAY_AUTH_TOKEN = os.environ.get("RELAY_AUTH_TOKEN", "").strip()
 N8N_BASE_URL = os.environ.get("N8N_BASE_URL", "http://127.0.0.1:5678").rstrip("/")
+WF10_WEBHOOK_TOKEN = os.environ.get("WF10_WEBHOOK_TOKEN", "").strip()
 OPENBB_MACRO_BASE_URL = os.environ.get("OPENBB_MACRO_BASE_URL", "http://127.0.0.1:8090").rstrip("/")
 OPENBB_MACRO_ENDPOINTS_JSON = os.environ.get("OPENBB_MACRO_ENDPOINTS_JSON", "").strip()
 OPENBB_API_KEY = os.environ.get("OPENBB_API_KEY", "").strip()
 OPENBB_TIMEOUT_SEC = max(1, int(os.environ.get("OPENBB_TIMEOUT_SEC", "3")))
 CATALOG_CACHE_TTL_SEC = max(30, int(os.environ.get("CATALOG_CACHE_TTL_SEC", "900")))
+UNIVERSE_SNAPSHOT_FETCH_COUNT = 500
 
 ALLOWED_TIMEFRAMES = {"M1", "M5", "M15", "H1", "H4", "D1"}
 ASSET_CLASSES_RE = re.compile(r"^[A-Z,]{0,64}$")
@@ -256,7 +258,12 @@ def fetch_universe_catalog(refresh: bool = False, asset_classes: str = "FX,METAL
 
 
 def fetch_universe_is_snapshot(symbol: str, timeframe: str = "D1", count: int = 500) -> dict[str, Any]:
-    """为 Mac 选标模块提供强制物理截断（前 70% IS）的 D1 K 线快照。"""
+    """为 Mac 选标模块提供强制物理截断（前 70% IS）的 D1 K 线快照。
+
+    防滑窗套取 OOS 约束:
+    - 已入库品种：先对全量 market_bars 执行 split_is_oos 彻底物理隔离后 30% OOS，再在 IS 内切片 [-count:]。
+    - 未入库品种：服务端固定向 HK 拉取固定深度 500 根 D1，先截断丢弃后 30% OOS，再在 IS 内切片 [-count:]。
+    """
     if not SYMBOL_RE.match(symbol):
         raise ValueError("非法 symbol 参数")
     if timeframe != "D1":
@@ -265,10 +272,11 @@ def fetch_universe_is_snapshot(symbol: str, timeframe: str = "D1", count: int = 
         raise ValueError("count 必须在 10~500 之间")
 
     db_bars = fetch_market_bars(symbol, "D1")
-    source = "quant_ops_market_bars"
-    raw_bars = db_bars[-count:] if len(db_bars) >= 100 else []
-    if not raw_bars:
-        query = urllib.parse.urlencode({"symbol": symbol, "timeframe": "D1", "count": str(count)})
+    if len(db_bars) >= 100:
+        source = "quant_ops_market_bars"
+        raw_bars = db_bars
+    else:
+        query = urllib.parse.urlencode({"symbol": symbol, "timeframe": "D1", "count": str(UNIVERSE_SNAPSHOT_FETCH_COUNT)})
         relay_payload = _relay_get_json(f"/rates?{query}", timeout=20)
         raw_bars = list(relay_payload.get("rates") or [])
         source = "hk_relay_is_truncated"
@@ -284,14 +292,15 @@ def fetch_universe_is_snapshot(symbol: str, timeframe: str = "D1", count: int = 
             "bars": [],
         }
 
-    is_bars, _oos_discarded = split_is_oos(raw_bars)
+    is_all, _oos_discarded = split_is_oos(raw_bars)
+    is_bars = is_all[-count:]
     return {
         "symbol": symbol,
         "timeframe": "D1",
         "source": source,
         "total_raw_count": len(raw_bars),
         "count": len(is_bars),
-        "split_note": f"服务端已物理丢弃后 {int((1 - IS_RATIO) * 100)}% OOS 样本，仅返回前 {int(IS_RATIO * 100)}% IS",
+        "split_note": f"服务端已物理丢弃全量后 {int((1 - IS_RATIO) * 100)}% OOS 样本，仅返回前 {int(IS_RATIO * 100)}% IS 切片",
         "bars": is_bars,
     }
 
@@ -328,6 +337,9 @@ def fetch_macro_context() -> dict[str, Any]:
             parsed = json.loads(OPENBB_MACRO_ENDPOINTS_JSON)
             if isinstance(parsed, dict):
                 endpoints = {str(k): str(v) for k, v in parsed.items() if str(v).startswith("/")}
+            if not endpoints:
+                logger.warning("OPENBB_MACRO_ENDPOINTS_JSON 格式无效或未包含以 / 开头的只读端点，降级回纯 MT5 基线")
+                openbb_status = "degraded_fallback"
         except Exception as exc:
             logger.warning("OPENBB_MACRO_ENDPOINTS_JSON 解析失败，降级回纯 MT5 基线: %s", exc)
             openbb_status = "degraded_fallback"
@@ -380,11 +392,15 @@ def forward_universe_proposal(payload: dict[str, Any]) -> tuple[int, dict[str, A
     if len(raw) > MAX_PROPOSAL_BODY_BYTES:
         raise ValueError("提案体积超限 (>512KB)")
 
+    headers = {"Content-Type": "application/json"}
+    if WF10_WEBHOOK_TOKEN:
+        headers["X-WF10-Token"] = WF10_WEBHOOK_TOKEN
+
     req = urllib.request.Request(
         f"{N8N_BASE_URL}/webhook/wf10/universe-propose",
         data=raw,
         method="POST",
-        headers={"Content-Type": "application/json"},
+        headers=headers,
     )
     try:
         with urllib.request.urlopen(req, timeout=240) as resp:

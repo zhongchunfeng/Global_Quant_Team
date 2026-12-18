@@ -187,15 +187,43 @@ def sanitize_proposed_symbols(
     return cleaned
 
 
-def _pre_filter_catalog_for_snapshot(catalog_symbols: list[dict[str, Any]], active_set: set[str], limit: int = 25) -> list[dict[str, Any]]:
-    """静态规格预筛（按实时相对点差排序），限制拉取 HK D1 快照的候选上限 <= 25。"""
+def derive_action_type(items: list[dict[str, Any]]) -> str:
+    """根据最终提案明细的实际动作集合派生 action_type。"""
+    actions = {str(x.get("action", "onboard")).strip().lower() for x in items}
+    if actions == {"retire"}:
+        return "retire"
+    if "onboard" in actions and "retire" in actions:
+        return "rebalance_pool"
+    return "onboard"
+
+
+def _pre_filter_catalog_for_snapshot(
+    catalog_symbols: list[dict[str, Any]],
+    active_set: set[str],
+    limit: int = 25,
+    now_ts: int | None = None,
+) -> list[dict[str, Any]]:
+    """静态规格预筛（前置剔除僵尸报价与无效规格，按相对点差排序），限制拉取 HK D1 快照 <= 25。"""
+    ref_now = int(now_ts if now_ts is not None else time.time())
     valid: list[tuple[float, dict[str, Any]]] = []
     for s in catalog_symbols:
         sym = str(s.get("symbol", "")).strip()
         bid = float(s.get("bid") or 0.0)
         point = float(s.get("point") or 0.0)
         spread = float(s.get("spread") or 0.0)
-        if not sym or sym in active_set or bid <= 0 or point <= 0:
+        tick_time = int(s.get("tick_time") or 0)
+        vol_min = float(s.get("volume_min") or 0.0)
+        tick_val = float(s.get("trade_tick_value") or 0.0)
+        if (
+            not sym
+            or sym in active_set
+            or bid <= 0
+            or point <= 0
+            or tick_time <= 0
+            or (ref_now - tick_time) > 72 * 3600
+            or vol_min <= 0
+            or tick_val <= 0
+        ):
             continue
         rel_spread = (spread * point) / bid
         valid.append((rel_spread, s))
@@ -313,7 +341,7 @@ def run_propose_mode(args: argparse.Namespace, token: str) -> int:
     proposal_payload = {
         "proposal_id": f"univ_{stamp}",
         "trace_id": f"trace_univ_{stamp}",
-        "action_type": "onboard",
+        "action_type": derive_action_type(enriched_symbols),
         "proposed_by": "mac_selector+researcher+constructor",
         "model_provider": model_provider,
         "model_id": model_id,

@@ -5,6 +5,7 @@
       "parameters": {
         "httpMethod": "POST",
         "path": "wf10/universe-propose",
+        "authentication": "headerAuth",
         "responseMode": "responseNode",
         "options": {}
       },
@@ -24,7 +25,8 @@
       "name": "读取当前活跃标的池",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.5,
-      "position": [360, 300]
+      "position": [360, 300],
+      "onError": "continueErrorOutput"
     },
     {
       "parameters": {
@@ -40,31 +42,34 @@
       "name": "独立拉取HK实时合约目录",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [580, 300]
+      "position": [580, 300],
+      "onError": "continueErrorOutput"
     },
     {
       "parameters": {
-        "jsCode": "const MAX_ACTIVE = 12;\nconst req = $('接收Mac选标提案Webhook').first().json.body || {};\nconst poolRow = $('读取当前活跃标的池').first().json || {};\nconst hkCatalog = $input.first().json || {};\nconst toHex = (s) => Array.from(new TextEncoder().encode(s), b => b.toString(16).padStart(2, '0')).join('');\n\nconst activeSymbols = Array.isArray(poolRow.active_symbols) ? poolRow.active_symbols : [];\nconst activeCount = Number(poolRow.active_count || activeSymbols.length || 0);\nconst hkMap = new Map((hkCatalog.symbols || []).map(s => [String(s.symbol), s]));\n\nconst proposalId = String(req.proposal_id || `univ_${Date.now()}`);\nconst traceId = String(req.trace_id || `trace_${proposalId}`);\nconst actionType = String(req.action_type || 'onboard');\nconst rawProposed = Array.isArray(req.proposed_symbols) ? req.proposed_symbols : [];\n\nconst verifiedSymbols = [];\nconst verificationErrors = [];\nfor (const item of rawProposed) {\n  const sym = String(item.symbol || '').trim();\n  const act = String(item.action || 'onboard').trim();\n  if (!sym) continue;\n  if (act === 'onboard') {\n    const hkSpec = hkMap.get(sym);\n    if (!hkSpec) {\n      verificationErrors.push(`HK MT5 目录中不存在或不可交易: ${sym}`);\n      continue;\n    }\n    verifiedSymbols.push({\n      ...item,\n      symbol: sym,\n      action: 'onboard',\n      asset_class: hkSpec.inferred_asset_class || item.asset_class || 'OTHER',\n      description: hkSpec.description || '',\n      spec: hkSpec\n    });\n  } else if (act === 'retire') {\n    verifiedSymbols.push({ ...item, symbol: sym, action: 'retire' });\n  }\n}\n\nconst netDelta = verifiedSymbols.filter(x => x.action === 'onboard').length - verifiedSymbols.filter(x => x.action === 'retire').length;\nif (activeCount + netDelta > MAX_ACTIVE) {\n  verificationErrors.push(`活跃池将达 ${activeCount + netDelta} 个，超过上限 ${MAX_ACTIVE}`);\n}\nif (verifiedSymbols.length === 0) {\n  throw new Error(`选标提案校验失败: ${verificationErrors.join('; ') || '无有效标的'}`);\n}\n\nconst rawModel = String(req.model_id || '').trim();\nconst aliases = new Set(['', 'researcher', 'constructor', 'quantdev']);\nconst modelProvider = String(req.model_provider || 'google-oauth').trim() || 'google-oauth';\nconst modelId = aliases.has(rawModel.toLowerCase()) ? 'gemini-4-neon' : rawModel;\nconst macroMode = req.macro_source_mode === 'hybrid_openbb' ? 'hybrid_openbb' : 'mt5_only_fallback';\n\nconst detMetrics = {\n  ...(req.deterministic_metrics || {}),\n  nuc_verification: {\n    active_symbols_before: activeSymbols,\n    active_count_before: activeCount,\n    hk_catalog_count: (hkCatalog.symbols || []).length,\n    verification_errors: verificationErrors\n  }\n};\n\nreturn [{\n  json: {\n    proposal_id: proposalId,\n    trace_id: traceId,\n    action_type: actionType,\n    proposed_by: String(req.proposed_by || 'mac_selector+researcher+constructor'),\n    model_provider: modelProvider,\n    model_id: modelId,\n    macro_source_mode: macroMode,\n    active_symbols: activeSymbols,\n    verified_symbols: verifiedSymbols,\n    verification_errors: verificationErrors,\n    research_rationale: String(req.research_rationale || ''),\n    agent_traces: Array.isArray(req.agent_traces) ? req.agent_traces : [],\n    det_metrics_hex: toHex(JSON.stringify(detMetrics)),\n    verified_symbols_hex: toHex(JSON.stringify(verifiedSymbols)),\n    rationale_hex: toHex(String(req.research_rationale || ''))\n  }\n}];"
+        "jsCode": "const MAX_ACTIVE = 12;\nconst req = $('接收Mac选标提案Webhook').first().json.body || {};\nconst poolRow = $('读取当前活跃标的池').first().json || {};\nconst hkCatalog = $input.first().json || {};\nconst toHex = (s) => Array.from(new TextEncoder().encode(s), b => b.toString(16).padStart(2, '0')).join('');\n\nconst activeSymbols = Array.isArray(poolRow.active_symbols) ? poolRow.active_symbols : [];\nconst activeSet = new Set(activeSymbols.map(s => String(s)));\nconst activeCount = Number(poolRow.active_count || activeSymbols.length || 0);\nconst hkMap = new Map((hkCatalog.symbols || []).map(s => [String(s.symbol), s]));\n\nconst proposalId = String(req.proposal_id || `univ_${Date.now()}`).trim();\nconst traceId = String(req.trace_id || `trace_${proposalId}`).trim();\nconst actionType = String(req.action_type || 'onboard').trim();\nif (!['onboard', 'retire', 'rebalance_pool'].includes(actionType)) {\n  throw new Error(`非法 action_type: ${actionType}`);\n}\nconst rawProposed = Array.isArray(req.proposed_symbols) ? req.proposed_symbols : [];\n\nconst verifiedSymbols = [];\nconst verificationErrors = [];\nconst seen = new Set();\nfor (const item of rawProposed) {\n  const sym = String(item.symbol || '').trim();\n  const act = String(item.action || 'onboard').trim().toLowerCase();\n  if (!sym) {\n    verificationErrors.push('存在空 symbol 项');\n    continue;\n  }\n  if (seen.has(sym)) {\n    verificationErrors.push(`提案内包含重复标的: ${sym}`);\n    continue;\n  }\n  seen.add(sym);\n  if (act === 'onboard') {\n    if (activeSet.has(sym)) {\n      verificationErrors.push(`标的已在活跃池中，禁止重复 onboard: ${sym}`);\n      continue;\n    }\n    const hkSpec = hkMap.get(sym);\n    if (!hkSpec) {\n      verificationErrors.push(`HK MT5 目录中不存在或不可交易: ${sym}`);\n      continue;\n    }\n    verifiedSymbols.push({\n      ...item,\n      symbol: sym,\n      action: 'onboard',\n      asset_class: hkSpec.inferred_asset_class || item.asset_class || 'OTHER',\n      description: hkSpec.description || '',\n      spec: hkSpec\n    });\n  } else if (act === 'retire') {\n    if (!activeSet.has(sym)) {\n      verificationErrors.push(`待下架标的不在当前活跃池中: ${sym}`);\n      continue;\n    }\n    verifiedSymbols.push({ ...item, symbol: sym, action: 'retire' });\n  } else {\n    verificationErrors.push(`非法动作 ${act} (${sym})`);\n  }\n}\n\nconst netDelta = verifiedSymbols.filter(x => x.action === 'onboard').length - verifiedSymbols.filter(x => x.action === 'retire').length;\nif (activeCount + netDelta > MAX_ACTIVE) {\n  verificationErrors.push(`活跃池将达 ${activeCount + netDelta} 个，超过上限 ${MAX_ACTIVE}`);\n}\nif (verificationErrors.length > 0 || verifiedSymbols.length === 0) {\n  throw new Error(`选标提案校验阻断: ${verificationErrors.join('; ') || '无有效标的'}`);\n}\n\nconst rawModel = String(req.model_id || '').trim();\nconst aliases = new Set(['', 'researcher', 'constructor', 'quantdev']);\nconst isAlias = aliases.has(rawModel.toLowerCase());\nconst modelProvider = isAlias ? 'google-oauth' : (String(req.model_provider || 'google-oauth').trim() || 'google-oauth');\nconst modelId = isAlias ? 'gemini-4-neon' : rawModel;\nconst macroMode = req.macro_source_mode === 'hybrid_openbb' ? 'hybrid_openbb' : 'mt5_only_fallback';\n\nconst detMetrics = {\n  ...(req.deterministic_metrics || {}),\n  nuc_verification: {\n    active_symbols_before: activeSymbols,\n    active_count_before: activeCount,\n    hk_catalog_count: (hkCatalog.symbols || []).length,\n    verification_errors: []\n  }\n};\n\nconst rowEnvelope = {\n  proposal_id: proposalId,\n  trace_id: traceId,\n  action_type: actionType,\n  proposed_by: String(req.proposed_by || 'mac_selector+researcher+constructor'),\n  model_id: modelId,\n  macro_source_mode: macroMode,\n  deterministic_metrics: detMetrics,\n  proposed_symbols: verifiedSymbols,\n  research_rationale: String(req.research_rationale || '')\n};\n\nreturn [{\n  json: {\n    proposal_id: proposalId,\n    trace_id: traceId,\n    action_type: actionType,\n    proposed_by: rowEnvelope.proposed_by,\n    model_provider: modelProvider,\n    model_id: modelId,\n    macro_source_mode: macroMode,\n    active_symbols: activeSymbols,\n    verified_symbols: verifiedSymbols,\n    research_rationale: rowEnvelope.research_rationale,\n    agent_traces: Array.isArray(req.agent_traces) ? req.agent_traces : [],\n    proposal_row_hex: toHex(JSON.stringify(rowEnvelope))\n  }\n}];"
       },
       "id": "wf10-verify",
       "name": "NUC确定性复核合约与12上限",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [800, 300]
+      "position": [800, 300],
+      "onError": "continueErrorOutput"
     },
     {
       "parameters": {
         "operation": "executeQuery",
-        "query": "INSERT INTO universe_proposals (\n  proposal_id, trace_id, action_type, proposed_by, model_id, macro_source_mode,\n  deterministic_metrics, proposed_symbols, research_rationale, status\n) VALUES (\n  $1, $2, $3, $4, $5, $6,\n  convert_from(decode($7, 'hex'), 'UTF8')::jsonb,\n  convert_from(decode($8, 'hex'), 'UTF8')::jsonb,\n  convert_from(decode($9, 'hex'), 'UTF8'),\n  'pending_risk'\n)\nON CONFLICT (proposal_id) DO UPDATE SET\n  deterministic_metrics = EXCLUDED.deterministic_metrics,\n  proposed_symbols = EXCLUDED.proposed_symbols,\n  research_rationale = EXCLUDED.research_rationale,\n  status = 'pending_risk'\nRETURNING proposal_id, status;",
+        "query": "INSERT INTO universe_proposals (\n  proposal_id, trace_id, action_type, proposed_by, model_id, macro_source_mode,\n  deterministic_metrics, proposed_symbols, research_rationale, status\n)\nSELECT\n  x.proposal_id, x.trace_id, x.action_type, x.proposed_by, x.model_id, x.macro_source_mode,\n  x.deterministic_metrics, x.proposed_symbols, x.research_rationale, 'pending_risk'\nFROM jsonb_to_record(convert_from(decode($1, 'hex'), 'UTF8')::jsonb) AS x(\n  proposal_id TEXT, trace_id TEXT, action_type TEXT, proposed_by TEXT, model_id TEXT, macro_source_mode TEXT,\n  deterministic_metrics JSONB, proposed_symbols JSONB, research_rationale TEXT\n)\nON CONFLICT (proposal_id) DO UPDATE SET\n  deterministic_metrics = EXCLUDED.deterministic_metrics,\n  proposed_symbols = EXCLUDED.proposed_symbols,\n  research_rationale = EXCLUDED.research_rationale,\n  status = 'pending_risk'\nWHERE universe_proposals.status IN ('pending_risk', 'pending_cio')\nRETURNING proposal_id, status;",
         "options": {
-          "queryReplacement": "={{ $json.proposal_id }},={{ $json.trace_id }},={{ $json.action_type }},={{ $json.proposed_by }},={{ $json.model_id }},={{ $json.macro_source_mode }},={{ $json.det_metrics_hex }},={{ $json.verified_symbols_hex }},={{ $json.rationale_hex }}"
+          "queryReplacement": "={{ $json.proposal_row_hex }}"
         }
       },
       "id": "wf10-save-pending",
       "name": "落库初始提案(pending_risk)",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.5,
-      "position": [1020, 300]
+      "position": [1020, 300],
+      "onError": "continueErrorOutput"
     },
     {
       "parameters": {
@@ -83,24 +88,26 @@
       "name": "二防risk异构对抗审查",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [1240, 300]
+      "position": [1240, 300],
+      "onError": "continueErrorOutput"
     },
     {
       "parameters": {
-        "jsCode": "const MAX_CHARS = 65536;\nconst ctx = $('NUC确定性复核合约与12上限').first().json || {};\nconst riskResp = $input.first().json || {};\nconst toHex = (s) => Array.from(new TextEncoder().encode(s), b => b.toString(16).padStart(2, '0')).join('');\nconst redact = (s) => String(s || '')\n  .replace(/Bearer\\s+[A-Za-z0-9._\\-]{8,}/gi, 'Bearer [REDACTED]')\n  .replace(/sk-[A-Za-z0-9_\\-]{12,}/g, 'sk-[REDACTED]')\n  .replace(/(API_SERVER_KEY|OPENAI_API_KEY|DEEPSEEK_API_KEY|GEMINI_API_KEY)\\s*[:=]\\s*\\S+/gi, '$1=[REDACTED]');\nconst clip = (s) => { const c = redact(s); return c.length <= MAX_CHARS ? c : c.slice(0, MAX_CHARS) + '\\n...[TRUNCATED]'; };\n\nconst msg = riskResp?.choices?.[0]?.message || {};\nconst riskContent = clip(msg.content || '');\nconst riskReasoning = clip(msg.reasoning_content || msg.reasoning || '');\nconst vetoMatch = riskContent.match(/\\{[\\s\\S]*?\"veto\"\\s*:\\s*(true|false)[\\s\\S]*?\\}/i);\nconst riskVeto = vetoMatch ? vetoMatch[1].toLowerCase() === 'true' : true;\n\nconst riskModelRaw = String(riskResp?.model || '').trim();\nconst riskModelId = (!riskModelRaw || riskModelRaw === 'risk') ? 'deepseek-reasoner' : riskModelRaw;\n\nconst riskReview = {\n  veto_flag: riskVeto,\n  parsed_json_found: Boolean(vetoMatch),\n  model_provider: 'deepseek',\n  model_id: riskModelId,\n  output_text: riskContent,\n  reasoning_chars: riskReasoning.length\n};\n\nconst decisions = [\n  {\n    trace_id: ctx.trace_id,\n    workflow_id: 'WF-10',\n    ref_id: ctx.proposal_id,\n    actor: 'researcher+constructor',\n    defense_line: 'L1_RESEARCH',\n    evidence_tier: 'TIER_4_AGENT_REPORT',\n    model_provider: ctx.model_provider || 'google-oauth',\n    model_id: ctx.model_id || 'gemini-4-neon',\n    temperature: 0.2,\n    latency_ms: null,\n    token_usage: {},\n    input_snapshot: {\n      proposal_id: ctx.proposal_id,\n      action_type: ctx.action_type,\n      macro_source_mode: ctx.macro_source_mode,\n      active_symbols: ctx.active_symbols,\n      proposed_symbols: (ctx.verified_symbols || []).map(x => ({ symbol: x.symbol, action: x.action, score: x.score }))\n    },\n    reasoning_text: clip(JSON.stringify((ctx.agent_traces || []).map(t => ({ role: t.role, reasoning: t.reasoning_text || '' })))),\n    output_text: clip(ctx.research_rationale || ''),\n    verdict: { proposed_count: (ctx.verified_symbols || []).length, verification_errors: ctx.verification_errors || [] },\n    veto_flag: false,\n    hitl_required: true,\n    hitl_status: 'pending_human'\n  },\n  {\n    trace_id: ctx.trace_id,\n    workflow_id: 'WF-10',\n    ref_id: ctx.proposal_id,\n    actor: 'risk',\n    defense_line: 'L2_CHALLENGE',\n    evidence_tier: 'TIER_4_AGENT_REPORT',\n    model_provider: 'deepseek',\n    model_id: riskModelId,\n    temperature: 0.1,\n    latency_ms: null,\n    token_usage: (riskResp && typeof riskResp.usage === 'object' && riskResp.usage) ? riskResp.usage : {},\n    input_snapshot: {\n      proposal_id: ctx.proposal_id,\n      active_symbols: ctx.active_symbols,\n      proposed_symbols: (ctx.verified_symbols || []).map(x => ({ symbol: x.symbol, action: x.action, asset_class: x.asset_class }))\n    },\n    reasoning_text: riskReasoning,\n    output_text: riskContent,\n    verdict: { veto_flag: riskVeto, parsed_json_found: Boolean(vetoMatch) },\n    veto_flag: riskVeto,\n    hitl_required: true,\n    hitl_status: 'pending_human'\n  }\n];\n\nconst symList = (ctx.verified_symbols || []).map(x => `${x.action}:${x.symbol}(score=${x.score ?? '-'})`).join(', ');\nconst feishuText = [\n  riskVeto\n    ? `⛔ [WF-10 标的准入评审 · 二防风控否决] 提案: ${ctx.proposal_id}`\n    : `🧭 [WF-10 标的准入评审 · 待人类CIO审批] 提案: ${ctx.proposal_id}`,\n  `Trace: ${ctx.trace_id} | 一防模型: ${ctx.model_provider}/${ctx.model_id} | 二防模型: deepseek/${riskModelId}`,\n  `宏观模式: ${ctx.macro_source_mode} | 候选清单: ${symList}`,\n  `--- 二防 CRO 结论 ---`,\n  riskContent.slice(0, 1200),\n  `--- 审批命令 (NUC) ---`,\n  `python3 ~/docker/p3_5_aaia_blackbox/05_approve_universe_proposal.py --proposal-id ${ctx.proposal_id} --decision approve --reason \"...\"${riskVeto ? ' --override-veto' : ''}`\n].join('\\n');\n\nreturn [{\n  json: {\n    proposal_id: ctx.proposal_id,\n    trace_id: ctx.trace_id,\n    risk_veto: riskVeto,\n    risk_review: riskReview,\n    risk_review_hex: toHex(JSON.stringify(riskReview)),\n    decisions_hex: toHex(JSON.stringify(decisions)),\n    feishu_text: feishuText\n  }\n}];"
+        "jsCode": "const MAX_CHARS = 65536;\nconst ctx = $('NUC确定性复核合约与12上限').first().json || {};\nconst savedRow = $('落库初始提案(pending_risk)').first().json || {};\nif (!savedRow.proposal_id) {\n  throw new Error(`提案 ${ctx.proposal_id} 已处于终审态，拒绝重放覆写`);\n}\nconst riskResp = $input.first().json || {};\nconst toHex = (s) => Array.from(new TextEncoder().encode(s), b => b.toString(16).padStart(2, '0')).join('');\nconst redact = (s) => String(s || '')\n  .replace(/Bearer\\s+[A-Za-z0-9._\\-]{8,}/gi, 'Bearer [REDACTED]')\n  .replace(/sk-[A-Za-z0-9_\\-]{12,}/g, 'sk-[REDACTED]')\n  .replace(/(API_SERVER_KEY|OPENAI_API_KEY|DEEPSEEK_API_KEY|GEMINI_API_KEY)\\s*[:=]\\s*\\S+/gi, '$1=[REDACTED]');\nconst clip = (s) => { const c = redact(s); return c.length <= MAX_CHARS ? c : c.slice(0, MAX_CHARS) + '\\n...[TRUNCATED]'; };\n\nconst msg = riskResp?.choices?.[0]?.message || {};\nconst riskContent = clip(msg.content || '');\nconst riskReasoning = clip(msg.reasoning_content || msg.reasoning || '');\nconst vetoMatches = [...riskContent.matchAll(/\\{[^{}]*?\"veto\"\\s*:\\s*(true|false)[^{}]*?\\}/gi)];\nconst lastVetoMatch = vetoMatches.length > 0 ? vetoMatches[vetoMatches.length - 1] : null;\nconst riskVeto = lastVetoMatch ? lastVetoMatch[1].toLowerCase() === 'true' : true;\n\nconst riskModelRaw = String(riskResp?.model || '').trim();\nconst riskModelId = (!riskModelRaw || riskModelRaw === 'risk') ? 'deepseek-reasoner' : riskModelRaw;\n\nconst traces = Array.isArray(ctx.agent_traces) ? ctx.agent_traces : [];\nconst l1LatencyMs = traces.reduce((acc, t) => acc + (Number(t?.latency_ms) || 0), 0) || null;\nconst l1Usage = traces.reduce((acc, t) => {\n  const u = (t && typeof t.token_usage === 'object' && t.token_usage) ? t.token_usage : {};\n  acc.prompt_tokens += Number(u.prompt_tokens || 0);\n  acc.completion_tokens += Number(u.completion_tokens || 0);\n  acc.total_tokens += Number(u.total_tokens || 0);\n  return acc;\n}, { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 });\n\nconst riskReview = {\n  veto_flag: riskVeto,\n  parsed_json_found: Boolean(lastVetoMatch),\n  model_provider: 'deepseek',\n  model_id: riskModelId,\n  output_text: riskContent,\n  reasoning_chars: riskReasoning.length\n};\n\nconst decisions = [\n  {\n    trace_id: ctx.trace_id,\n    workflow_id: 'WF-10',\n    ref_id: ctx.proposal_id,\n    actor: 'researcher+constructor',\n    defense_line: 'L1_RESEARCH',\n    evidence_tier: 'TIER_4_AGENT_REPORT',\n    model_provider: ctx.model_provider || 'google-oauth',\n    model_id: ctx.model_id || 'gemini-4-neon',\n    temperature: 0.2,\n    latency_ms: l1LatencyMs,\n    token_usage: l1Usage,\n    input_snapshot: {\n      proposal_id: ctx.proposal_id,\n      action_type: ctx.action_type,\n      macro_source_mode: ctx.macro_source_mode,\n      active_symbols: ctx.active_symbols,\n      proposed_symbols: (ctx.verified_symbols || []).map(x => ({ symbol: x.symbol, action: x.action, score: x.score }))\n    },\n    reasoning_text: clip(JSON.stringify(traces.map(t => ({ role: t.role, reasoning: t.reasoning_text || '' })))),\n    output_text: clip(ctx.research_rationale || ''),\n    verdict: { proposed_count: (ctx.verified_symbols || []).length },\n    veto_flag: false,\n    hitl_required: true,\n    hitl_status: 'pending_human'\n  },\n  {\n    trace_id: ctx.trace_id,\n    workflow_id: 'WF-10',\n    ref_id: ctx.proposal_id,\n    actor: 'risk',\n    defense_line: 'L2_CHALLENGE',\n    evidence_tier: 'TIER_4_AGENT_REPORT',\n    model_provider: 'deepseek',\n    model_id: riskModelId,\n    temperature: 0.1,\n    latency_ms: null,\n    token_usage: (riskResp && typeof riskResp.usage === 'object' && riskResp.usage) ? riskResp.usage : {},\n    input_snapshot: {\n      proposal_id: ctx.proposal_id,\n      active_symbols: ctx.active_symbols,\n      proposed_symbols: (ctx.verified_symbols || []).map(x => ({ symbol: x.symbol, action: x.action, asset_class: x.asset_class }))\n    },\n    reasoning_text: riskReasoning,\n    output_text: riskContent,\n    verdict: { veto_flag: riskVeto, parsed_json_found: Boolean(lastVetoMatch) },\n    veto_flag: riskVeto,\n    hitl_required: true,\n    hitl_status: 'pending_human'\n  }\n];\n\nconst symList = (ctx.verified_symbols || []).map(x => `${x.action}:${x.symbol}(score=${x.score ?? '-'})`).join(', ');\nconst feishuText = [\n  riskVeto\n    ? `⛔ [WF-10 标的准入评审 · 二防风控否决] 提案: ${ctx.proposal_id}`\n    : `🧭 [WF-10 标的准入评审 · 待人类CIO审批] 提案: ${ctx.proposal_id}`,\n  `Trace: ${ctx.trace_id} | 一防模型: ${ctx.model_provider}/${ctx.model_id} | 二防模型: deepseek/${riskModelId}`,\n  `宏观模式: ${ctx.macro_source_mode} | 候选清单: ${symList}`,\n  `--- 二防 CRO 结论 ---`,\n  riskContent.slice(0, 1200),\n  `--- 审批命令 (NUC) ---`,\n  `python3 ~/docker/p3_5_aaia_blackbox/05_approve_universe_proposal.py --proposal-id ${ctx.proposal_id} --decision approve --reason \"...\"${riskVeto ? ' --override-veto' : ''}`\n].join('\\n');\n\nreturn [{\n  json: {\n    proposal_id: ctx.proposal_id,\n    trace_id: ctx.trace_id,\n    proposal_id_hex: toHex(ctx.proposal_id),\n    trace_id_hex: toHex(ctx.trace_id),\n    risk_veto: riskVeto,\n    risk_review: riskReview,\n    risk_review_hex: toHex(JSON.stringify(riskReview)),\n    decisions_hex: toHex(JSON.stringify(decisions)),\n    feishu_text: feishuText\n  }\n}];"
       },
       "id": "wf10-pack-aaia",
       "name": "编码双防线AAIA黑匣子与审批摘要",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [1460, 300]
+      "position": [1460, 300],
+      "onError": "continueErrorOutput"
     },
     {
       "parameters": {
         "operation": "executeQuery",
-        "query": "WITH ins_adl AS (\n  INSERT INTO agent_decision_log (\n    trace_id, workflow_id, ref_id, actor, defense_line, evidence_tier,\n    model_provider, model_id, temperature, latency_ms, token_usage,\n    input_snapshot, reasoning_text, output_text,\n    verdict, veto_flag, hitl_required, hitl_status\n  )\n  SELECT\n    x.trace_id, x.workflow_id, x.ref_id, x.actor, x.defense_line, x.evidence_tier,\n    coalesce(x.model_provider, 'unknown'), coalesce(x.model_id, 'unknown'),\n    x.temperature, x.latency_ms, coalesce(x.token_usage, '{}'::jsonb),\n    coalesce(x.input_snapshot, '{}'::jsonb), coalesce(x.reasoning_text, ''), coalesce(x.output_text, ''),\n    coalesce(x.verdict, '{}'::jsonb), x.veto_flag, coalesce(x.hitl_required, true), coalesce(x.hitl_status, 'pending_human')\n  FROM jsonb_to_recordset(convert_from(decode($3, 'hex'), 'UTF8')::jsonb) AS x(\n    trace_id TEXT, workflow_id TEXT, ref_id TEXT, actor TEXT, defense_line TEXT, evidence_tier TEXT,\n    model_provider TEXT, model_id TEXT, temperature NUMERIC, latency_ms INT, token_usage JSONB,\n    input_snapshot JSONB, reasoning_text TEXT, output_text TEXT,\n    verdict JSONB, veto_flag BOOLEAN, hitl_required BOOLEAN, hitl_status TEXT\n  )\n  RETURNING id\n),\nupd_prop AS (\n  UPDATE universe_proposals\n  SET risk_review = convert_from(decode($2, 'hex'), 'UTF8')::jsonb,\n      status = 'pending_cio'\n  WHERE proposal_id = $1\n  RETURNING proposal_id, status\n),\nins_al AS (\n  INSERT INTO audit_log (actor, action, strategy_id, detail)\n  VALUES ('wf10_universe', CASE WHEN $4::boolean THEN 'UNIVERSE_PROPOSAL_RISK_VETOED' ELSE 'UNIVERSE_PROPOSAL_PENDING_CIO' END, $1, jsonb_build_object('trace_id', $5, 'risk_veto', $4::boolean))\n  RETURNING id\n)\nSELECT\n  (SELECT count(*) FROM ins_adl) AS adl_inserted,\n  (SELECT status FROM upd_prop) AS proposal_status,\n  (SELECT id FROM ins_al) AS audit_id;",
+        "query": "WITH ins_adl AS (\n  INSERT INTO agent_decision_log (\n    trace_id, workflow_id, ref_id, actor, defense_line, evidence_tier,\n    model_provider, model_id, temperature, latency_ms, token_usage,\n    input_snapshot, reasoning_text, output_text,\n    verdict, veto_flag, hitl_required, hitl_status\n  )\n  SELECT\n    x.trace_id, x.workflow_id, x.ref_id, x.actor, x.defense_line, x.evidence_tier,\n    coalesce(x.model_provider, 'unknown'), coalesce(x.model_id, 'unknown'),\n    x.temperature, x.latency_ms, coalesce(x.token_usage, '{}'::jsonb),\n    coalesce(x.input_snapshot, '{}'::jsonb), coalesce(x.reasoning_text, ''), coalesce(x.output_text, ''),\n    coalesce(x.verdict, '{}'::jsonb), x.veto_flag, coalesce(x.hitl_required, true), coalesce(x.hitl_status, 'pending_human')\n  FROM jsonb_to_recordset(convert_from(decode($3, 'hex'), 'UTF8')::jsonb) AS x(\n    trace_id TEXT, workflow_id TEXT, ref_id TEXT, actor TEXT, defense_line TEXT, evidence_tier TEXT,\n    model_provider TEXT, model_id TEXT, temperature NUMERIC, latency_ms INT, token_usage JSONB,\n    input_snapshot JSONB, reasoning_text TEXT, output_text TEXT,\n    verdict JSONB, veto_flag BOOLEAN, hitl_required BOOLEAN, hitl_status TEXT\n  )\n  RETURNING id\n),\nupd_prop AS (\n  UPDATE universe_proposals\n  SET risk_review = convert_from(decode($2, 'hex'), 'UTF8')::jsonb,\n      status = 'pending_cio'\n  WHERE proposal_id = convert_from(decode($1, 'hex'), 'UTF8')\n    AND status IN ('pending_risk', 'pending_cio')\n  RETURNING proposal_id, status\n),\nins_al AS (\n  INSERT INTO audit_log (actor, action, strategy_id, detail)\n  VALUES (\n    'wf10_universe',\n    CASE WHEN $4::boolean THEN 'UNIVERSE_PROPOSAL_RISK_VETOED' ELSE 'UNIVERSE_PROPOSAL_PENDING_CIO' END,\n    convert_from(decode($1, 'hex'), 'UTF8'),\n    jsonb_build_object('trace_id', convert_from(decode($5, 'hex'), 'UTF8'), 'risk_veto', $4::boolean)\n  )\n  RETURNING id\n)\nSELECT\n  (SELECT count(*) FROM ins_adl) AS adl_inserted,\n  (SELECT status FROM upd_prop) AS proposal_status,\n  (SELECT id FROM ins_al) AS audit_id;",
         "options": {
-          "queryReplacement": "={{ $json.proposal_id }},={{ $json.risk_review_hex }},={{ $json.decisions_hex }},={{ $json.risk_veto }},={{ $json.trace_id }}"
+          "queryReplacement": "={{ $json.proposal_id_hex }},={{ $json.risk_review_hex }},={{ $json.decisions_hex }},={{ $json.risk_veto }},={{ $json.trace_id_hex }}"
         }
       },
       "id": "wf10-save-aaia",
@@ -136,16 +143,60 @@
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.1,
       "position": [2120, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: false, error: $json.error?.message || $json.message || 'WF-10 处理失败或校验阻断' }) }}",
+        "options": {
+          "responseCode": 422
+        }
+      },
+      "id": "wf10-error-resp",
+      "name": "返回错误JSON",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1460, 560]
     }
   ],
   "connections": {
     "接收Mac选标提案Webhook": { "main": [[{"node": "读取当前活跃标的池", "type": "main", "index": 0}]] },
-    "读取当前活跃标的池": { "main": [[{"node": "独立拉取HK实时合约目录", "type": "main", "index": 0}]] },
-    "独立拉取HK实时合约目录": { "main": [[{"node": "NUC确定性复核合约与12上限", "type": "main", "index": 0}]] },
-    "NUC确定性复核合约与12上限": { "main": [[{"node": "落库初始提案(pending_risk)", "type": "main", "index": 0}]] },
-    "落库初始提案(pending_risk)": { "main": [[{"node": "二防risk异构对抗审查", "type": "main", "index": 0}]] },
-    "二防risk异构对抗审查": { "main": [[{"node": "编码双防线AAIA黑匣子与审批摘要", "type": "main", "index": 0}]] },
-    "编码双防线AAIA黑匣子与审批摘要": { "main": [[{"node": "Fail-Closed落库AAIA黑匣子与状态推进", "type": "main", "index": 0}]] },
+    "读取当前活跃标的池": {
+      "main": [
+        [{"node": "独立拉取HK实时合约目录", "type": "main", "index": 0}],
+        [{"node": "返回错误JSON", "type": "main", "index": 0}]
+      ]
+    },
+    "独立拉取HK实时合约目录": {
+      "main": [
+        [{"node": "NUC确定性复核合约与12上限", "type": "main", "index": 0}],
+        [{"node": "返回错误JSON", "type": "main", "index": 0}]
+      ]
+    },
+    "NUC确定性复核合约与12上限": {
+      "main": [
+        [{"node": "落库初始提案(pending_risk)", "type": "main", "index": 0}],
+        [{"node": "返回错误JSON", "type": "main", "index": 0}]
+      ]
+    },
+    "落库初始提案(pending_risk)": {
+      "main": [
+        [{"node": "二防risk异构对抗审查", "type": "main", "index": 0}],
+        [{"node": "返回错误JSON", "type": "main", "index": 0}]
+      ]
+    },
+    "二防risk异构对抗审查": {
+      "main": [
+        [{"node": "编码双防线AAIA黑匣子与审批摘要", "type": "main", "index": 0}],
+        [{"node": "返回错误JSON", "type": "main", "index": 0}]
+      ]
+    },
+    "编码双防线AAIA黑匣子与审批摘要": {
+      "main": [
+        [{"node": "Fail-Closed落库AAIA黑匣子与状态推进", "type": "main", "index": 0}],
+        [{"node": "返回错误JSON", "type": "main", "index": 0}]
+      ]
+    },
     "Fail-Closed落库AAIA黑匣子与状态推进": { "main": [[{"node": "推送飞书CIO审批卡片", "type": "main", "index": 0}]] },
     "推送飞书CIO审批卡片": { "main": [[{"node": "返回提案受理JSON", "type": "main", "index": 0}]] }
   },

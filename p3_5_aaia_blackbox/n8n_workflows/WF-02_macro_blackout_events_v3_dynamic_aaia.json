@@ -61,7 +61,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const resp = $json || {};\nconst prep = $('准备动态宏观查询与trace_id').first().json || {};\nconst allowedSymbols = new Set((prep.active_targets || []).map(r => String(r.symbol)));\nconst msg = resp?.choices?.[0]?.message || {};\nconst raw = String(msg.content || '[]');\nconst cleaned = raw.replace(/```json\\s*/gi, '').replace(/```/g, '').trim();\nlet events = [];\ntry {\n  const parsed = JSON.parse(cleaned);\n  if (Array.isArray(parsed)) events = parsed;\n} catch (e) {\n  throw new Error('macro 返回非合法 JSON: ' + raw.slice(0, 300));\n}\nconst valid = [];\nfor (const ev of events) {\n  if (!ev.symbol || !ev.event_name || !ev.start_ts || !ev.end_ts) continue;\n  const sym = String(ev.symbol).trim();\n  if (allowedSymbols.size > 0 && !allowedSymbols.has(sym)) continue;\n  const impact = ev.impact === 'HIGH' ? 'HIGH' : 'MEDIUM';\n  const slug = String(ev.event_name).toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 24);\n  const event_id = `${sym}_${ev.start_ts}_${slug}`;\n  valid.push({\n    json: {\n      event_id,\n      symbol: sym,\n      event_name: String(ev.event_name),\n      impact,\n      start_ts: ev.start_ts,\n      end_ts: ev.end_ts,\n      source_agent: 'macro'\n    }\n  });\n}\nif (valid.length === 0) {\n  return [{ json: { empty: true, raw_count: 0, summary: '未来24小时活跃标的池无中高危宏观禁交易事件。' } }];\n}\nreturn valid;"
+        "jsCode": "const resp = $json || {};\nconst prep = $('准备动态宏观查询与trace_id').first().json || {};\nconst allowedSymbols = new Set((prep.active_targets || []).map(r => String(r.symbol)));\nconst toHex = (s) => Array.from(new TextEncoder().encode(s), b => b.toString(16).padStart(2, '0')).join('');\nconst msg = resp?.choices?.[0]?.message || {};\nconst raw = String(msg.content || '[]');\nconst cleaned = raw.replace(/```json\\s*/gi, '').replace(/```/g, '').trim();\nlet events = [];\ntry {\n  const parsed = JSON.parse(cleaned);\n  if (Array.isArray(parsed)) events = parsed;\n} catch (e) {\n  throw new Error('macro 返回非合法 JSON: ' + raw.slice(0, 300));\n}\nconst valid = [];\nconst invalidEvents = [];\nfor (const ev of events) {\n  if (!ev.symbol || !ev.event_name || !ev.start_ts || !ev.end_ts) {\n    invalidEvents.push({ reason: 'missing_fields', raw: ev });\n    continue;\n  }\n  const sym = String(ev.symbol).trim();\n  if (allowedSymbols.size > 0 && !allowedSymbols.has(sym)) {\n    invalidEvents.push({ reason: 'symbol_not_in_active_pool', symbol: sym });\n    continue;\n  }\n  const startMs = Date.parse(String(ev.start_ts));\n  const endMs = Date.parse(String(ev.end_ts));\n  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {\n    invalidEvents.push({ reason: 'invalid_time_range', symbol: sym, start_ts: ev.start_ts, end_ts: ev.end_ts });\n    continue;\n  }\n  const impact = ev.impact === 'HIGH' ? 'HIGH' : 'MEDIUM';\n  const slug = String(ev.event_name).toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 24);\n  const event_id = `${sym}_${ev.start_ts}_${slug}`;\n  const rowObj = {\n    event_id,\n    symbol: sym,\n    event_name: String(ev.event_name),\n    impact,\n    start_ts: new Date(startMs).toISOString(),\n    end_ts: new Date(endMs).toISOString(),\n    source_agent: 'macro'\n  };\n  valid.push({\n    json: {\n      ...rowObj,\n      event_hex: toHex(JSON.stringify(rowObj)),\n      invalid_dropped_count: invalidEvents.length\n    }\n  });\n}\nif (valid.length === 0) {\n  return [{ json: { empty: true, raw_count: 0, invalid_dropped_count: invalidEvents.length, invalid_events: invalidEvents, summary: '未来24小时活跃标的池无中高危宏观禁交易事件。' } }];\n}\nreturn valid;"
       },
       "id": "wf02-parse",
       "name": "解析与校验事件JSON",
@@ -100,16 +100,17 @@
     {
       "parameters": {
         "operation": "executeQuery",
-        "query": "INSERT INTO blackout_events (event_id, symbol, event_name, impact, start_ts, end_ts, source_agent)\nVALUES ($1, $2, $3, $4, $5::timestamptz, $6::timestamptz, $7)\nON CONFLICT (event_id) DO UPDATE SET\n  impact = EXCLUDED.impact,\n  end_ts = EXCLUDED.end_ts;",
+        "query": "INSERT INTO blackout_events (event_id, symbol, event_name, impact, start_ts, end_ts, source_agent)\nSELECT x.event_id, x.symbol, x.event_name, x.impact, x.start_ts::timestamptz, x.end_ts::timestamptz, x.source_agent\nFROM jsonb_to_record(convert_from(decode($1, 'hex'), 'UTF8')::jsonb) AS x(\n  event_id TEXT, symbol TEXT, event_name TEXT, impact TEXT, start_ts TEXT, end_ts TEXT, source_agent TEXT\n)\nON CONFLICT (event_id) DO UPDATE SET\n  impact = EXCLUDED.impact,\n  end_ts = EXCLUDED.end_ts;",
         "options": {
-          "queryReplacement": "={{ $json.event_id }},={{ $json.symbol }},={{ $json.event_name }},={{ $json.impact }},={{ $json.start_ts }},={{ $json.end_ts }},={{ $json.source_agent }}"
+          "queryReplacement": "={{ $json.event_hex }}"
         }
       },
       "id": "wf02-pg-upsert",
       "name": "写入blackout_events",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.5,
-      "position": [1440, 200]
+      "position": [1440, 200],
+      "onError": "continueRegularOutput"
     },
     {
       "parameters": {

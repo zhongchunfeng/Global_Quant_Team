@@ -34,7 +34,13 @@
       "position": [
         224,
         0
-      ]
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "Fx9kGIsIzX41SXx1",
+          "name": "Postgres (quant_ops)"
+        }
+      }
     },
     {
       "parameters": {
@@ -59,7 +65,13 @@
           ]
         },
         "options": {
-          "timeout": 20000
+          "timeout": 20000,
+          "batching": {
+            "batch": {
+              "batchSize": 4,
+              "batchInterval": 500
+            }
+          }
         }
       },
       "id": "80e677bd-ff13-4772-9537-2dc93ae00ec3",
@@ -228,7 +240,7 @@
         80
       ],
       "parameters": {
-        "jsCode": "const targets = $('从symbol_registry读取活跃品种').all().map(x => ({ json: x.json }));\nreturn targets;"
+        "jsCode": "const failedRaw = $(\"从NUC中继拉取K线\").all(1).map(x => x.json || {});\nconst allTargets = $(\"从symbol_registry读取活跃品种\").all().map(x => x.json || {});\nconst failedKeys = new Set(failedRaw.filter(x => x.symbol && x.timeframe).map(x => `${x.symbol}::${x.timeframe}`));\nconst retryList = failedKeys.size > 0\n  ? allTargets.filter(t => failedKeys.has(`${t.symbol}::${t.timeframe}`))\n  : allTargets;\nreturn retryList.map(t => ({ json: t }));"
       }
     },
     {
@@ -245,7 +257,13 @@
         "genericAuthType": "httpHeaderAuth",
         "method": "GET",
         "options": {
-          "timeout": 20000
+          "timeout": 20000,
+          "batching": {
+            "batch": {
+              "batchSize": 4,
+              "batchInterval": 500
+            }
+          }
         },
         "queryParameters": {
           "parameters": [
@@ -286,9 +304,9 @@
       "parameters": {
         "operation": "executeQuery",
         "options": {
-          "queryReplacement": "={{ JSON.stringify({ workflow: 'WF-01', root_cause: $('判定根因与自愈策略').first().json.root_cause, remediation: $('判定根因与自愈策略').first().json.remediation, sample_error: $('判定根因与自愈策略').first().json.sample_error, last_error: $json.error?.message || $json.message || '' }) }}"
+          "queryReplacement": "={{ Array.from(new TextEncoder().encode(JSON.stringify({ workflow: 'WF-01', root_cause: $('判定根因与自愈策略').first().json.root_cause, remediation: $('判定根因与自愈策略').first().json.remediation, sample_error: $('判定根因与自愈策略').first().json.sample_error, last_error: $json.error?.message || $json.message || '' })), b => b.toString(16).padStart(2, '0')).join('') }}"
         },
-        "query": "INSERT INTO audit_log (actor, action, strategy_id, detail)\nVALUES ('wf01', 'WF01_RATES_FETCH_FAILED', NULL, $1::jsonb)\nRETURNING id, ts;"
+        "query": "INSERT INTO audit_log (actor, action, strategy_id, detail)\nVALUES ('wf01', 'WF01_RATES_FETCH_FAILED', NULL, convert_from(decode($1, 'hex'), 'UTF8')::jsonb)\nRETURNING id, ts;"
       },
       "executeOnce": true,
       "credentials": {

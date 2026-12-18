@@ -101,6 +101,31 @@ class TestApproveUniverseProposal(unittest.TestCase):
         )
         self.assertEqual(forced, [])
 
+    def test_blocks_reapproving_finalized_proposal_and_re_enables_disabled_symbol_sql(self) -> None:
+        mod = _load_approve_module()
+        done_prop = self._sample_proposal(veto=False)
+        done_prop["status"] = "applied"
+        with self.assertRaises(ValueError):
+            mod.build_approval_plan(done_prop, decision="approve", approve_symbols=None, override_veto=False, active_count=2)
+
+        # 验证 SQL 生成：含事务锁、重上架重置 disabled->research_only、零值 digits=0 不被覆盖为 2
+        src = APPROVE_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("pg_advisory_xact_lock", src)
+        self.assertIn("WHEN symbol_registry.status = 'disabled' THEN 'research_only'", src)
+        self.assertIn("AND status IN ('pending_risk', 'pending_cio')", src)
+        self.assertEqual(mod._opt_int({"digits": 0}, "digits", 2), 0)
+
+    def test_retire_conflict_matches_job_strategy_symbols_and_avoids_prefix_false_positive(self) -> None:
+        mod = _load_approve_module()
+        jobs = [
+            {"job_id": "j_link", "status": "queued", "strategy_symbols": ["XAUUSD-ECN"], "payload": {"task": "optimize"}},
+            {"job_id": "j_other", "status": "queued", "strategy_symbols": ["US300"], "payload": {"task": "test US300"}},
+        ]
+        c1 = mod.validate_retire_conflicts(["XAUUSD-ECN"], [], jobs, force_retire=False)
+        self.assertEqual(len(c1), 1)
+        c2 = mod.validate_retire_conflicts(["US30"], [], jobs, force_retire=False)
+        self.assertEqual(c2, [], "短代码 US30 不应被 US300 误伤")
+
 
 if __name__ == "__main__":
     unittest.main()

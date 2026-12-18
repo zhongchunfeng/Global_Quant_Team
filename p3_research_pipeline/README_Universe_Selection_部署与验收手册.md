@@ -57,6 +57,7 @@ for p in sorted(spec.get('paths', {}).keys()):
 RELAY_BASE_URL=http://172.17.0.1:8701
 RELAY_AUTH_TOKEN=<与 /etc/quant-bridge/relay.env 一致>
 N8N_BASE_URL=http://127.0.0.1:5678
+WF10_WEBHOOK_TOKEN=<与 n8n WF-10 Webhook Header Auth (X-WF10-Token) 一致的随机密钥>
 # 可选：按上面探测出的实际路径填写，留空则自动优雅降级为 mt5_only_fallback
 OPENBB_MACRO_BASE_URL=http://127.0.0.1:8090
 OPENBB_MACRO_ENDPOINTS_JSON='{"vix":"/api/v1/your_verified_endpoint"}'
@@ -84,7 +85,7 @@ cd ~/docker/p3_5_aaia_blackbox/web_console
 | `p2_n8n_workflows/WF-01_market_bars_ingest_v3_dynamic_selfheal.json` | 旧 `WF-01` | Postgres (`quant_app`) + Relay Header Auth |
 | `p3_5_aaia_blackbox/n8n_workflows/WF-02_macro_blackout_events_v3_dynamic_aaia.json` | 旧 `WF-02` | Postgres (`quant_app`) + `macro` Header Auth + 飞书 Hook |
 | `p3_5_aaia_blackbox/n8n_workflows/WF-09_mac_queue_dispatcher_v2_aaia.json` | 原 `WF-09`（原地更新） | Postgres (`quant_app`) + Mac 3 席 Header Auth |
-| `p3_5_aaia_blackbox/n8n_workflows/WF-10_universe_admission_review.json` | 新增 | Postgres (`quant_app`) + Relay Auth + `risk` Header Auth + 飞书 Hook |
+| `p3_5_aaia_blackbox/n8n_workflows/WF-10_universe_admission_review.json` | 新增 | Webhook Header Auth (`X-WF10-Token`) + Postgres (`quant_app`) + Relay Auth + `risk` Header Auth + 飞书 Hook |
 
 ---
 

@@ -163,8 +163,8 @@ def score_universe_candidates(
 
         bid = float(spec.get("bid") or 0.0)
         tick_time = int(spec.get("tick_time") or 0)
-        if bid <= 0 or (tick_time > 0 and (ref_now - tick_time) > STALE_QUOTE_MAX_SEC):
-            rejected.append({"symbol": sym, "reason": "STALE_QUOTE:无有效报价或报价停更>72h"})
+        if bid <= 0 or tick_time <= 0 or (ref_now - tick_time) > STALE_QUOTE_MAX_SEC:
+            rejected.append({"symbol": sym, "reason": "STALE_QUOTE:无有效报价、无tick时间戳或报价停更>72h"})
             continue
 
         bars = bars_by_symbol.get(sym) or []
@@ -218,11 +218,14 @@ def score_universe_candidates(
         # 1. 成本效率分 (0~100, 权重 30%)
         cost_score = max(0.0, min(100.0, 100.0 * (1.0 - item["spread_atr_ratio"] / MAX_SPREAD_TO_ATR_RATIO)))
 
-        # 2. 持有成本分 (0~100, 权重 15%): 双边掉期越低分越高
+        # 2. 持有成本分 (0~100, 权重 15%): 按 swap_mode 区分点数 vs 年化百分比口径
         swap_long = float(spec.get("swap_long") or 0.0)
         swap_short = float(spec.get("swap_short") or 0.0)
+        swap_mode = int(spec.get("swap_mode") or 0)
         worst_neg_swap = max(0.0, -min(swap_long, swap_short))
-        swap_score = max(0.0, min(100.0, 100.0 * math.exp(-worst_neg_swap / 15.0)))
+        # swap_mode 2/3/5/6 为年化百分比类口径（如 -6.5%），其余多为点数/货币口径
+        swap_scale = 8.0 if swap_mode in {2, 3, 5, 6} else 20.0
+        swap_score = max(0.0, min(100.0, 100.0 * math.exp(-worst_neg_swap / swap_scale)))
 
         # 3. 风控粒度分 (0~100, 权重 20%): 最小手风险占 100k 预算越低越好，触发 10k 警示扣 20 分
         gran_score = max(0.0, min(100.0, 100.0 * (1.0 - gran["risk_ratio_hard"])))
