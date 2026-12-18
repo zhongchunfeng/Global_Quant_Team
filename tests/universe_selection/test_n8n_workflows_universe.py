@@ -1,0 +1,55 @@
+"""Task 5 (及 Task 7 扩展) TDD 测试：验证 WF-10 标的准入对抗评审工作流结构与合规安全约束。"""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import re
+import unittest
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+WF10_PATH = REPO_ROOT / "p3_5_aaia_blackbox" / "n8n_workflows" / "WF-10_universe_admission_review.json"
+
+
+class TestUniverseN8nWorkflows(unittest.TestCase):
+    def test_wf10_structure_security_and_aaia_fail_closed(self) -> None:
+        self.assertTrue(WF10_PATH.exists(), f"缺少工作流文件: {WF10_PATH}")
+        raw = WF10_PATH.read_text(encoding="utf-8")
+        wf = json.loads(raw)
+        nodes = wf.get("nodes") or []
+        self.assertGreaterEqual(len(nodes), 9)
+
+        # 1. Webhook 路径正确
+        webhooks = [n for n in nodes if n.get("type") == "n8n-nodes-base.webhook"]
+        self.assertEqual(len(webhooks), 1)
+        self.assertEqual(webhooks[0]["parameters"]["path"], "wf10/universe-propose")
+
+        # 2. 包含独立调用 :8701/symbols/catalog 复核节点与二防 risk (:8644) 节点
+        http_nodes = [n for n in nodes if n.get("type") == "n8n-nodes-base.httpRequest"]
+        urls = [str(n["parameters"].get("url", "")) for n in http_nodes]
+        self.assertTrue(any(":8701/symbols/catalog" in u for u in urls), "缺少 HK 目录独立复核 HTTP 节点")
+        risk_nodes = [n for n in http_nodes if ":8644/v1/chat/completions" in str(n["parameters"].get("url", ""))]
+        self.assertEqual(len(risk_nodes), 1, "缺少二防 risk (:8644) 对抗审查节点")
+        self.assertGreaterEqual(int(risk_nodes[0]["parameters"].get("options", {}).get("timeout", 0)), 180000)
+
+        # 3. 写入 universe_proposals 与 Fail-Closed 写入 agent_decision_log（Hex 编码防逗号拆参）
+        pg_nodes = [n for n in nodes if n.get("type") == "n8n-nodes-base.postgres"]
+        queries = [str(n["parameters"].get("query", "")) for n in pg_nodes]
+        self.assertTrue(any("INSERT INTO universe_proposals" in q and "decode(" in q for q in queries), "缺少 Hex 写入 universe_proposals 节点")
+        aaia_nodes = [n for n in pg_nodes if "INSERT INTO agent_decision_log" in str(n["parameters"].get("query", ""))]
+        self.assertEqual(len(aaia_nodes), 1, "缺少 AAIA 黑匣子落库节点")
+        self.assertIn("decode(", aaia_nodes[0]["parameters"]["query"])
+        # Fail-Closed：不得设置 continueErrorOutput 吞掉黑匣子失败
+        self.assertNotEqual(aaia_nodes[0].get("onError"), "continueErrorOutput")
+
+        # 4. 记录 L1_RESEARCH + L2_CHALLENGE 且零真实凭据/飞书真实 hook
+        self.assertIn("L1_RESEARCH", raw)
+        self.assertIn("L2_CHALLENGE", raw)
+        self.assertIn("gemini-4-neon", raw)
+        self.assertIn("deepseek-reasoner", raw)
+        self.assertNotRegex(raw, r"open\.feishu\.cn/open-apis/bot/v2/hook/[0-9a-f-]{16,}")
+        self.assertNotRegex(raw, r"\bsk-[A-Za-z0-9_-]{16,}")
+
+
+if __name__ == "__main__":
+    unittest.main()
