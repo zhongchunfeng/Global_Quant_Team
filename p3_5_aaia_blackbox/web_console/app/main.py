@@ -11,6 +11,7 @@ import base64
 import csv
 import hashlib
 import hmac
+import importlib.util
 import io
 import json
 import os
@@ -26,6 +27,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.middleware.gzip import GZipMiddleware
 
 from config import HERMES_AGENTS, Settings, get_settings
 from db_client import (
@@ -36,14 +38,37 @@ from db_client import (
     fetch_l0_snapshot_logs,
     fetch_n8n_and_strategies,
     fetch_overview_daily,
+    fetch_risk_model_snapshot_detail,
+    fetch_risk_model_snapshots,
+    fetch_risk_vertex_history,
     record_ops_audit_log,
 )
 from job_runner import JobManager, redact_line
 
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,80}$")
 SAFE_SYMBOLS_RE = re.compile(r"^[A-Za-z0-9_.,\-]{1,256}$")
+SAFE_TICKER_RE = re.compile(r"^[A-Z0-9.\-]{1,12}$")
 SAFE_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+def _load_risk_data_model(cfg: Settings) -> Any:
+    """单源加载 p3_6_global_risk_layer/risk_data_model.py（同时兼容容器挂载 /scripts 与本地源码目录）。"""
+    cached = sys.modules.get("quant_team_risk_data_model")
+    if cached is not None:
+        return cached
+    candidates = [cfg.scripts_root / "p3_6_global_risk_layer" / "risk_data_model.py"]
+    for parent in Path(__file__).resolve().parents:
+        candidates.append(parent / "p3_6_global_risk_layer" / "risk_data_model.py")
+    for path in candidates:
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location("quant_team_risk_data_model", path)
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules["quant_team_risk_data_model"] = mod
+                spec.loader.exec_module(mod)
+                return mod
+    raise RuntimeError("未找到统一风险数据模型模块 p3_6_global_risk_layer/risk_data_model.py")
 
 
 # ---- Pydantic 请求模型（必须位于模块顶层，供 from __future__ import annotations 正确解析） ----
@@ -117,6 +142,12 @@ class FrmSyncReq(BaseModel):
     days: int = Field(default=0, ge=0, le=2500)
 
 
+class PortfolioAnalyzeReq(BaseModel):
+    weights: dict[str, float] = Field(min_length=1, max_length=40)
+    max_weight_cap: float = Field(default=0.35, ge=0.10, le=1.0)
+    num_trials: int = Field(default=25, ge=2, le=5000)
+
+
 class MacLlmSwitchReq(BaseModel):
     role: Literal["all", "researcher", "constructor", "quantdev"] = "all"
     preset: str = Field(default="", max_length=48)
@@ -185,7 +216,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         raise RuntimeError("CISA Fail-Closed: 必须设置环境变量 CONSOLE_PASSWORD 后方可启动控制台！")
     session_secret = (cfg.session_secret or hashlib.sha256((cfg.console_password or "dev").encode()).hexdigest()).encode()
 
-    app = FastAPI(title="Quant Team 全栈指挥中心 V3", docs_url=None, redoc_url=None)
+    app = FastAPI(title="Quant Team 全栈指挥中心 V4", docs_url=None, redoc_url=None)
+    app.add_middleware(GZipMiddleware, minimum_size=500)
     manager = JobManager(cfg)
 
     def _make_session_token(username: str) -> str:
@@ -555,11 +587,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         live_gate = live_data if (live_ok and isinstance(live_data, dict) and live_data.get("regime")) else None
         fallback_snap = db_sum.get("latest_snapshot") or db_sum.get("latest_history")
         active = live_gate or fallback_snap
+        latest_hist = db_sum.get("latest_history") or {}
+        latest_mkpi = db_sum.get("latest_model_kpi") or {}
+        quick_kpis: dict[str, Any] = {
+            "spy_garch_evt_es_975_pct": latest_mkpi.get("spy_garch_evt_es_975_pct", latest_hist.get("spy_ewma_es_975_pct")),
+            "vix_level": latest_mkpi.get("vix_level", latest_hist.get("vix")),
+            "vix_term_ratio": latest_mkpi.get("vix_term_ratio", latest_hist.get("vix_term_ratio")),
+            "hy_oas_pct": latest_mkpi.get("hy_oas_pct", latest_hist.get("hy_oas_pct")),
+            "fed_net_liquidity_bn": latest_mkpi.get("fed_net_liquidity_bn", latest_hist.get("fed_net_liq_bn")),
+        }
+        if risk_model_cache["payload"] is not None:
+            km = (risk_model_cache["payload"].get("kpi_map") or {})
+            for k in list(quick_kpis.keys()):
+                if km.get(k) is not None:
+                    quick_kpis[k] = km[k]
         return {
             "live_connected": bool(live_gate),
             "live_http_code": live_code,
             "source": "FRM_LIVE_8703" if live_gate else ("PG_SNAPSHOT_FALLBACK" if fallback_snap else "UNINITIALIZED"),
             "active": active,
+            "quick_kpis": quick_kpis,
             "live_gate": live_gate,
             "db": db_sum,
         }
@@ -672,6 +719,308 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             serialize=True,
         )
         return rec.to_summary()
+
+    # ---- V4.0 全栈统一全球风险控制面、历史回放与十席风险数据模型 API ----
+    risk_model_cache: dict[str, Any] = {"ts": 0.0, "payload": None}
+    risk_model_lock = asyncio.Lock()
+
+    async def _fetch_live_risk_model(force: bool = False) -> tuple[dict[str, Any], bool, list[str]]:
+        rm = _load_risk_data_model(cfg)
+        now_t = time.monotonic()
+        if not force and risk_model_cache["payload"] is not None and (now_t - float(risk_model_cache["ts"])) < 60.0:
+            return risk_model_cache["payload"], True, []
+
+        async with risk_model_lock:
+            now_t = time.monotonic()
+            if not force and risk_model_cache["payload"] is not None and (now_t - float(risk_model_cache["ts"])) < 60.0:
+                return risk_model_cache["payload"], True, []
+
+            q_headers = {"X-FRM-Service-Token": cfg.frm_service_token} if cfg.frm_service_token else {}
+            (
+                (snap_ok, snap_code, snap_data),
+                (gate_ok, gate_code, gate_data),
+                (wl_ok, _wl_code, wl_data),
+                (md_ok, _md_code, md_data),
+                (sec_ok, _sec_code, sec_data),
+            ) = await asyncio.gather(
+                _http_json(f"{cfg.frm_bridge_url}/api/v1/dashboard/snapshot", timeout=12.0),
+                _http_json(f"{cfg.frm_bridge_url}/api/v1/quant-team/risk-gate", headers=q_headers, timeout=8.0),
+                _http_json(f"{cfg.frm_bridge_url}/api/v1/credit/watchlist", timeout=30.0),
+                _http_json(f"{cfg.frm_bridge_url}/api/v1/governance/models", timeout=8.0),
+                _http_json(f"{cfg.frm_bridge_url}/api/v1/governance/security", timeout=8.0),
+            )
+            warnings: list[str] = []
+            if snap_ok and isinstance(snap_data, dict) and snap_data.get("regime_banner"):
+                if not (gate_ok and isinstance(gate_data, dict)):
+                    warnings.append(f"risk-gate 接口响应异常 (HTTP {gate_code})，已由 snapshot 体制横幅兜底")
+                    gate_data = {}
+                payload = rm.normalize_risk_terminal_payload(
+                    snapshot=snap_data,
+                    risk_gate=gate_data if isinstance(gate_data, dict) else {},
+                    watchlist=wl_data if (wl_ok and isinstance(wl_data, list)) else [],
+                    models=md_data if (md_ok and isinstance(md_data, list)) else [],
+                    security=sec_data if (sec_ok and isinstance(sec_data, dict)) else {},
+                    source="FRM_LIVE_8703",
+                )
+                risk_model_cache["ts"] = time.monotonic()
+                risk_model_cache["payload"] = payload
+                return payload, True, warnings
+
+            warnings.append(f"上游 FRM (:8703) 快照拉取降级 (HTTP {snap_code})，自动切换 PostgreSQL 归档回退")
+            db_snap = await asyncio.to_thread(fetch_risk_model_snapshot_detail, cfg, None)
+            if db_snap:
+                return rm.rebuild_model_from_db_snapshot(db_snap), False, warnings
+
+            db_l0 = await asyncio.to_thread(fetch_l0_db_summary, cfg)
+            fallback_gate = (
+                (gate_data if (gate_ok and isinstance(gate_data, dict)) else None)
+                or db_l0.get("latest_snapshot")
+                or db_l0.get("latest_history")
+                or {}
+            )
+            payload = rm.normalize_risk_terminal_payload(
+                snapshot={},
+                risk_gate=fallback_gate,
+                watchlist=[],
+                models=[],
+                security={},
+                source="PG_L0_SUMMARY_FALLBACK" if fallback_gate else "UNINITIALIZED",
+            )
+            return payload, False, warnings
+
+    def _strip_heavy_model_markdown(model: dict[str, Any]) -> dict[str, Any]:
+        """从主终端载荷剥离 48KB 的 SR 26-2 全文 Markdown，改为点击台账弹窗时按需加载。"""
+        gov = model.get("governance") or {}
+        raw_models = gov.get("models") or []
+        slim_models = [
+            {k: v for k, v in m.items() if k != "markdown_body"}
+            for m in raw_models
+            if isinstance(m, dict)
+        ]
+        return {
+            **model,
+            "governance": {
+                **gov,
+                "models": slim_models,
+            },
+        }
+
+    async def _resolve_risk_model(force: bool = False, snapshot_id: int | None = None) -> tuple[dict[str, Any], bool, list[str]]:
+        rm = _load_risk_data_model(cfg)
+        if snapshot_id is not None and snapshot_id > 0:
+            row = await asyncio.to_thread(fetch_risk_model_snapshot_detail, cfg, snapshot_id)
+            if not row:
+                raise HTTPException(status_code=404, detail=f"未找到风险模型快照 #{snapshot_id}")
+            return rm.rebuild_model_from_db_snapshot(row), False, []
+        return await _fetch_live_risk_model(force=force)
+
+    @app.get("/api/risk-model/terminal")
+    async def api_risk_model_terminal(
+        force: bool = False,
+        snapshot_id: int | None = None,
+        user: str = Depends(require_auth),
+    ) -> dict[str, Any]:
+        (model, live_ok, warnings), db_sum, model_snaps = await asyncio.gather(
+            _resolve_risk_model(force=force, snapshot_id=snapshot_id),
+            asyncio.to_thread(fetch_l0_db_summary, cfg),
+            asyncio.to_thread(fetch_risk_model_snapshots, cfg, 30),
+        )
+        return {
+            "live_connected": live_ok,
+            "replay_snapshot_id": snapshot_id,
+            "warnings": warnings,
+            "model": _strip_heavy_model_markdown(model),
+            "db_summary": db_sum,
+            "archived_snapshots": model_snaps,
+        }
+
+    @app.get("/api/risk-model/models")
+    async def api_risk_model_sr26_models(
+        snapshot_id: int | None = None,
+        user: str = Depends(require_auth),
+    ) -> dict[str, Any]:
+        model, live_ok, _warnings = await _resolve_risk_model(force=False, snapshot_id=snapshot_id)
+        models = (model.get("governance") or {}).get("models") or []
+        return {"live_connected": live_ok, "count": len(models), "models": models}
+
+    @app.get("/api/risk-model/seats")
+    async def api_risk_model_seats(
+        snapshot_id: int | None = None,
+        user: str = Depends(require_auth),
+    ) -> dict[str, Any]:
+        rm = _load_risk_data_model(cfg)
+        (model, live_ok, warnings), db_sum = await asyncio.gather(
+            _resolve_risk_model(force=False, snapshot_id=snapshot_id),
+            asyncio.to_thread(fetch_l0_db_summary, cfg),
+        )
+        hmeta = {
+            **(db_sum.get("history_meta") or {}),
+            "regime_transitions": (db_sum.get("snapshot_meta") or {}).get("regime_transitions", 0),
+        }
+        proj = rm.build_all_seat_projections(model, history_meta=hmeta)
+        proj["live_connected"] = live_ok
+        proj["replay_snapshot_id"] = snapshot_id
+        proj["warnings"] = warnings
+        return proj
+
+    @app.get("/api/risk-model/seat/{seat_name}")
+    async def api_risk_model_seat_detail(
+        seat_name: str,
+        snapshot_id: int | None = None,
+        user: str = Depends(require_auth),
+    ) -> dict[str, Any]:
+        rm = _load_risk_data_model(cfg)
+        (model, live_ok, warnings), db_sum = await asyncio.gather(
+            _resolve_risk_model(force=False, snapshot_id=snapshot_id),
+            asyncio.to_thread(fetch_l0_db_summary, cfg),
+        )
+        hmeta = {
+            **(db_sum.get("history_meta") or {}),
+            "regime_transitions": (db_sum.get("snapshot_meta") or {}).get("regime_transitions", 0),
+        }
+        try:
+            proj = rm.build_seat_projection(model, seat_name, history_meta=hmeta)
+        except KeyError:
+            raise HTTPException(status_code=404, detail=f"未知席位: {seat_name}")
+        proj["live_connected"] = live_ok
+        proj["replay_snapshot_id"] = snapshot_id
+        proj["warnings"] = warnings
+        return proj
+
+    @app.get("/api/risk-model/snapshots")
+    async def api_risk_model_snapshots(
+        limit: int = 50,
+        user: str = Depends(require_auth),
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(fetch_risk_model_snapshots, cfg, limit)
+
+    @app.get("/api/risk-model/snapshots/diff")
+    async def api_risk_model_snapshots_diff(
+        left_id: int,
+        right_id: int,
+        user: str = Depends(require_auth),
+    ) -> dict[str, Any]:
+        if left_id <= 0 or right_id <= 0:
+            raise HTTPException(status_code=400, detail="快照 ID 必须为正整数")
+        rm = _load_risk_data_model(cfg)
+        left_row, right_row = await asyncio.gather(
+            asyncio.to_thread(fetch_risk_model_snapshot_detail, cfg, left_id),
+            asyncio.to_thread(fetch_risk_model_snapshot_detail, cfg, right_id),
+        )
+        if not left_row or not right_row:
+            raise HTTPException(status_code=404, detail="指定的历史模型快照不存在")
+        left_m = rm.rebuild_model_from_db_snapshot(left_row)
+        right_m = rm.rebuild_model_from_db_snapshot(right_row)
+        diff = rm.diff_model_snapshots(left_m, right_m)
+        diff["left_id"] = left_id
+        diff["right_id"] = right_id
+        diff["left_cst"] = left_row.get("observed_cst", "")
+        diff["right_cst"] = right_row.get("observed_cst", "")
+        return diff
+
+    @app.get("/api/risk-model/vertex/{symbol}/history")
+    async def api_risk_vertex_history(
+        symbol: str,
+        days: int = 180,
+        user: str = Depends(require_auth),
+    ) -> dict[str, Any]:
+        sym = symbol.strip().upper()
+        if not SAFE_TICKER_RE.match(sym):
+            raise HTTPException(status_code=400, detail="非法顶点代码")
+        return await asyncio.to_thread(fetch_risk_vertex_history, cfg, sym, days)
+
+    @app.get("/api/risk-model/credit/{symbol}")
+    async def api_risk_single_name_credit(
+        symbol: str,
+        user: str = Depends(require_auth),
+    ) -> dict[str, Any]:
+        sym = symbol.strip().upper()
+        if not SAFE_TICKER_RE.match(sym):
+            raise HTTPException(status_code=400, detail="非法证券代码（仅允许 1–12 位字母数字及 . -）")
+        ok, code, data = await _http_json(
+            f"{cfg.frm_bridge_url}/api/v1/credit/single-name/{sym}",
+            timeout=25.0,
+        )
+        if not ok or not isinstance(data, dict):
+            raise HTTPException(status_code=502 if code == 0 else code, detail=f"SEC 信用查询失败 (HTTP {code})")
+        return data
+
+    @app.post("/api/risk-model/portfolio/analyze")
+    async def api_risk_portfolio_analyze(
+        body: PortfolioAnalyzeReq,
+        user: str = Depends(require_auth),
+    ) -> dict[str, Any]:
+        cleaned: dict[str, float] = {}
+        total_w = 0.0
+        for raw_sym, raw_w in body.weights.items():
+            sym = str(raw_sym).strip().upper()
+            if not SAFE_TICKER_RE.match(sym):
+                raise HTTPException(status_code=400, detail=f"非法资产代码: {raw_sym}")
+            w = float(raw_w)
+            if w < 0.0 or w > 1.0:
+                raise HTTPException(status_code=400, detail=f"{sym} 权重必须在 0~1 之间")
+            if w > 0.0:
+                cleaned[sym] = round(w, 6)
+                total_w += w
+        if not cleaned or total_w <= 0.0:
+            raise HTTPException(status_code=400, detail="至少配置一个正权重的资产")
+        try:
+            await asyncio.to_thread(
+                record_ops_audit_log,
+                cfg,
+                user,
+                "RISK_PORTFOLIO_SANDBOX_ANALYZE",
+                {"symbols": sorted(cleaned.keys()), "max_weight_cap": body.max_weight_cap, "num_trials": body.num_trials},
+            )
+        except Exception:
+            pass
+        ok, code, data = await _http_json(
+            f"{cfg.frm_bridge_url}/api/v1/portfolio/analyze",
+            method="POST",
+            payload={
+                "weights": cleaned,
+                "max_weight_cap": body.max_weight_cap,
+                "num_trials": body.num_trials,
+            },
+            timeout=25.0,
+        )
+        if not ok or not isinstance(data, dict):
+            raise HTTPException(status_code=502 if code == 0 else code, detail=f"CVaR 沙盒求解失败 (HTTP {code}): {redact_line(str(data))}")
+        return data
+
+    @app.post("/api/jobs/frm_upstream_sync")
+    async def api_job_frm_upstream_sync(user: str = Depends(require_auth)) -> dict[str, Any]:
+        headers = {"Authorization": f"Bearer {cfg.frm_api_token}"} if cfg.frm_api_token else {}
+        ok, code, data = await _http_json(
+            f"{cfg.frm_bridge_url}/api/v1/system/sync",
+            method="POST",
+            headers=headers,
+            timeout=60.0,
+        )
+        risk_model_cache["ts"] = 0.0
+        risk_model_cache["payload"] = None
+        if not ok:
+            if code == 401:
+                raise HTTPException(
+                    status_code=401,
+                    detail="上游 FRM (:8703) 已启用写保护，请在 web_console/.env 配置 FRM_API_TOKEN 后重试（仍可使用「同步归档」将当前最新快照写入 PG）",
+                )
+            if code == 429:
+                raise HTTPException(status_code=429, detail="上游 FRM 行情同步正处于 60 秒冷却期内，请稍后重试")
+            raise HTTPException(status_code=502 if code == 0 else code, detail=f"上游 FRM 行情同步失败 (HTTP {code}): {redact_line(str(data))}")
+        try:
+            await asyncio.to_thread(
+                record_ops_audit_log,
+                cfg,
+                user,
+                "FRM_UPSTREAM_MARKET_SYNC",
+                {"snapshot_hash": data.get("snapshot_hash", "") if isinstance(data, dict) else ""},
+            )
+        except Exception:
+            pass
+        # 串联启动本地 PG 增量归档任务
+        job_summary = await api_job_frm_sync(FrmSyncReq(mode="incremental", days=14), user=user)
+        return {"ok": True, "upstream": data, "archive_job": job_summary}
 
     # ---- 自动化编排拓扑与工作流状态 ----
     @app.get("/api/n8n/status")

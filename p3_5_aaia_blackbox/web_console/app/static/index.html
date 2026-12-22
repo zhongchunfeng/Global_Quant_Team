@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Quant Team 全栈指挥中心 V3</title>
+  <title>Quant Team 全栈指挥中心 V4</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23111317'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-size='18' font-weight='700' fill='%23ffffff' font-family='sans-serif'%3EQ%3C/text%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/styles.css?v=3.7" />
+  <link rel="stylesheet" href="/static/styles.css?v=4.3" />
 </head>
 <body>
   <!-- 顶部单行指挥栏 -->
@@ -42,8 +42,8 @@
             <span class="nav-item-left"><span>⊞</span><span>总览与快捷控制台</span></span>
           </button>
           <button class="nav-item" data-view="global-risk">
-            <span class="nav-item-left"><span>◈</span><span>全球风险历史 (L0)</span></span>
-            <span class="nav-badge" id="nav-l0-badge">L0</span>
+            <span class="nav-item-left"><span>◈</span><span>全球风险控制面</span></span>
+            <span class="nav-badge" id="nav-l0-badge">FRM</span>
           </button>
           <button class="nav-item" data-view="hermes">
             <span class="nav-item-left"><span>◎</span><span>智能体矩阵 (10 席)</span></span>
@@ -84,8 +84,25 @@
             <p class="page-sub" id="overview-subtitle">来自 macro / pm / 多智能体实时采集 · 详细工具收归左侧菜单</p>
           </div>
           <div class="header-actions">
-            <input type="date" class="input" id="overview-date" style="width:155px;" />
-            <button class="btn btn-primary btn-sm" id="btn-refresh-overview">↻ 刷新今日资讯</button>
+            <input type="date" class="input" id="overview-date" name="overview_date" aria-label="选择总览日期" style="width:155px;" />
+            <button class="btn btn-primary btn-sm" id="btn-refresh-overview" type="button">↻ 刷新今日资讯</button>
+          </div>
+        </div>
+
+        <div class="l0-overview-banner" id="overview-l0-card">
+          <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;">
+            <span class="frm-regime-pill UNKNOWN" id="ov-l0-regime">REGIME: 探测中</span>
+            <div class="l0-overview-metrics mono">
+              <span>全局乘数 <strong id="ov-l0-scale">--</strong></span>
+              <span>SPY 1D ES <strong id="ov-l0-spy">--</strong></span>
+              <span>VIX/3M <strong id="ov-l0-vix">--</strong></span>
+              <span>US HY OAS <strong id="ov-l0-hy">--</strong></span>
+              <span>美元净流动性 <strong id="ov-l0-liq">--</strong></span>
+            </div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button type="button" class="frm-btn-dark primary" id="btn-ov-jump-risk">进入全球风险控制面 →</button>
+            <button type="button" class="frm-btn-dark" id="btn-ov-jump-seats">十席风险数据模型 →</button>
           </div>
         </div>
 
@@ -153,7 +170,7 @@
                 <h2 class="card-title">模块快捷入口</h2>
                 <span class="card-sub">按需进入详细视图</span>
               </div>
-              <button class="quick-link-row" data-jump="global-risk"><span>查看 L0 全球风险体制与历史记录</span><span>→</span></button>
+              <button class="quick-link-row" data-jump="global-risk"><span>进入全球风险控制面、历史归档与十席风险模型</span><span>→</span></button>
               <button class="quick-link-row" data-jump="hermes"><span>进入智能体 10 席监控与 Mac 模型切换</span><span>→</span></button>
               <button class="quick-link-row" data-jump="n8n"><span>查看自动化编排流程图 (WF-01~11)</span><span>→</span></button>
               <button class="quick-link-row" data-jump="pipeline"><span>运行行情回补与门禁压测</span><span>→</span></button>
@@ -163,47 +180,46 @@
         </div>
       </section>
 
-      <!-- ==================== 视图 1.5：L0 全球风险历史记录与 6 大资产桶闸门 ==================== -->
+      <!-- ==================== 视图 1.5：V4.0 全球风险控制面 (FRM) · 历史记录 · 全栈十席风险数据模型 ==================== -->
       <section id="view-global-risk" class="stack hidden">
-        <div class="page-header">
-          <div>
-            <h1 class="page-title">全球风险体制与历史记录 (L0 Top-Down Risk-First)</h1>
-            <p class="page-sub" id="l0-subtitle">严格零前视因果日频体制序列 (2019–至今) · CISA 只追加实盘快照留档 · 6 大资产桶标的无关风险总闸</p>
+        <!-- 深石墨态势头：1:1 对齐 Global FRM Systemic Risk Terminal V2 + 历史回放与归档控制 -->
+        <div class="frm-hero">
+          <div class="frm-hero-top">
+            <div>
+              <h1 class="frm-hero-title">GLOBAL FRM SYSTEMIC RISK TERMINAL · 全栈全球风险控制面与统一风险数据模型</h1>
+              <div class="frm-hero-sub" id="frm-hero-meta">Snapshot #-- | 正在连接 :8703 与 quant_ops 历史归档...</div>
+            </div>
+            <div class="frm-hero-actions">
+              <button type="button" class="frm-btn-dark" id="btn-frm-trust" title="点击跳转查看数据供应链血缘与 CISA 合规审计">DATA TRUST: 探测中</button>
+              <button type="button" class="frm-btn-dark" id="btn-frm-sr26-models">SR 26-2 模型台账 (--)</button>
+              <select class="frm-select-dark mono" id="risk-replay-select" name="risk_replay_snapshot" aria-label="选择实时态或历史归档风险快照">
+                <option value="">实时态 (:8703 Live)</option>
+              </select>
+              <button type="button" class="frm-btn-dark" id="btn-l0-refresh">↻ 刷新</button>
+              <button type="button" class="frm-btn-dark primary" id="btn-l0-sync-inc">▶ 增量归档 (14D)</button>
+              <button type="button" class="frm-btn-dark" id="btn-l0-sync-backfill">⟳ 全量回补 (2019+)</button>
+              <button type="button" class="frm-btn-dark" id="btn-frm-upstream-sync" title="受控触发 :8703 拉取最新全球市场行情并自动归档">⚡ 同步全球行情</button>
+            </div>
           </div>
-          <div class="header-actions">
-            <span class="badge" id="l0-source-badge">数据源探测中</span>
-            <button class="btn btn-sm" id="btn-l0-refresh">↻ 刷新</button>
-            <button class="btn btn-primary btn-sm" id="btn-l0-sync-inc">▶ 增量同步 (14天)</button>
-            <button class="btn btn-sm" id="btn-l0-sync-backfill">⟳ 全量历史回补 (2019–至今)</button>
+
+          <div class="frm-regime-strip">
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+              <span class="frm-regime-pill UNKNOWN" id="frm-regime-pill">REGIME: 探测中</span>
+              <span id="frm-regime-headline">正在获取全球跨资产尾部、传染、流动性与信用态势...</span>
+            </div>
+            <span class="mono" id="frm-regime-scale" style="font-weight:700;color:#e2e8f0;">全局仓位乘数 --</span>
           </div>
+
+          <div id="frm-warnings-bar" class="danger-banner hidden" style="margin:0;"></div>
+
+          <!-- 8 张核心宏观与尾部 KPI 卡片 -->
+          <div class="frm-kpi-grid-8" id="frm-kpi-grid-8"></div>
         </div>
 
-        <div class="kpi-grid">
-          <div class="kpi-card">
-            <div class="kpi-top"><span>当前全球风险体制</span><span class="badge" id="l0-kpi-trust">--</span></div>
-            <div class="kpi-value" id="l0-kpi-regime">--</div>
-            <div class="kpi-foot" id="l0-kpi-score">压力分 -- / 100 · 5d 斜率 --</div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-top"><span>全局风险预算乘数</span><span class="badge blue">标的无关</span></div>
-            <div class="kpi-value mono" id="l0-kpi-scale">--</div>
-            <div class="kpi-foot" id="l0-kpi-hash">Snapshot #--</div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-top"><span>因果历史覆盖天数</span><span class="badge green">零前视 PIT</span></div>
-            <div class="kpi-value mono" id="l0-kpi-days">--</div>
-            <div class="kpi-foot" id="l0-kpi-range">起止日期 -- ~ --</div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-top"><span>只追加实盘快照留档</span><span class="badge amber">不可篡改</span></div>
-            <div class="kpi-value mono" id="l0-kpi-snaps">--</div>
-            <div class="kpi-foot" id="l0-kpi-transitions">体制跳变记录 -- 次</div>
-          </div>
-        </div>
-
+        <!-- 6 大资产桶通用风险闸门（点击可按桶联动筛选 24 风险顶点） -->
         <div class="card">
           <div class="card-header">
-            <h2 class="card-title">6 大全球资产桶通用风险闸门（跨标的自动继承）</h2>
+            <h2 class="card-title">6 大全球资产桶通用风险闸门（全栈 10 席共享底座 · 点击按资产桶筛选顶点）</h2>
             <span class="card-sub" id="l0-bucket-note">依据 24 风险顶点 1D GARCH-EVT ES 与全局压力分动态缩放</span>
           </div>
           <div class="bucket-grid-6" id="l0-bucket-grid">
@@ -211,100 +227,421 @@
           </div>
         </div>
 
-        <div class="card">
-          <div class="card-header">
-            <h2 class="card-title">全球系统性风险压力分历史走势 (0–100)</h2>
-            <span class="card-sub mono" id="l0-chart-meta">警戒线：38 FRAGILE · 55 STRESS · 75 CRISIS</span>
-          </div>
-          <div class="l0-toolbar">
-            <div class="l0-range-group" id="l0-range-group">
-              <button class="l0-range-btn" type="button" data-days="30">30D</button>
-              <button class="l0-range-btn" type="button" data-days="90">90D</button>
-              <button class="l0-range-btn active" type="button" data-days="180">180D</button>
-              <button class="l0-range-btn" type="button" data-days="365">1Y</button>
-              <button class="l0-range-btn" type="button" data-days="2500">全量(2019+)</button>
-            </div>
-            <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
-              <select class="select" id="l0-filter-regime" style="width:130px;">
-                <option value="ALL">全部体制</option>
-                <option value="NORMAL">NORMAL</option>
-                <option value="FRAGILE">FRAGILE</option>
-                <option value="STRESS">STRESS</option>
-                <option value="CRISIS">CRISIS</option>
-              </select>
-              <input type="date" class="input" id="l0-filter-start" style="width:142px;" title="起始日期" />
-              <input type="date" class="input" id="l0-filter-end" style="width:142px;" title="结束日期" />
-              <button class="btn btn-sm" id="btn-l0-apply-filter" type="button">筛选</button>
-              <a class="btn btn-sm" id="link-l0-export-csv" href="/api/l0/history/export.csv?days=180" target="_blank" rel="noopener noreferrer">⬇ 导出 CSV</a>
-            </div>
-          </div>
-          <div class="l0-chart-wrap">
-            <svg class="l0-chart-svg" id="l0-chart-svg" viewBox="0 0 920 220" preserveAspectRatio="none"></svg>
-          </div>
+        <!-- 7 个专业子面板单行可滚动 Tablist -->
+        <div class="frm-tablist" id="frm-tablist" role="tablist" aria-label="全球风险控制面子视图">
+          <button type="button" class="frm-tab" role="tab" id="tab-frm-TAIL" data-rtab="TAIL" aria-selected="true">1. 全球尾部与流动性期限 (GARCH-EVT / FRTB)</button>
+          <button type="button" class="frm-tab" role="tab" id="tab-frm-CONTAGION" data-rtab="CONTAGION" aria-selected="false">2. 跨市场传染与矩阵降噪 (Ledoit-Wolf / t-Copula)</button>
+          <button type="button" class="frm-tab" role="tab" id="tab-frm-CREDIT" data-rtab="CREDIT" aria-selected="false">3. G4 流动性 · SEC 个股/AI 重债信用雷达</button>
+          <button type="button" class="frm-tab" role="tab" id="tab-frm-SANDBOX" data-rtab="SANDBOX" aria-selected="false">4. CVaR 优化沙盒 · 前瞻冲击与 SR 26-2 回测</button>
+          <button type="button" class="frm-tab" role="tab" id="tab-frm-HISTORY" data-rtab="HISTORY" aria-selected="false">5. 历史记录与跨期对比 (PIT &amp; Append-Only)</button>
+          <button type="button" class="frm-tab" role="tab" id="tab-frm-SEATS" data-rtab="SEATS" aria-selected="false">6. 全栈团队风险数据模型 (10 席共享/差异化)</button>
+          <button type="button" class="frm-tab" role="tab" id="tab-frm-SECURITY" data-rtab="SECURITY" aria-selected="false">7. CISA 合规 · 数据血缘与模型治理 (SR 26-2)</button>
         </div>
 
-        <div class="card">
-          <div class="card-header">
-            <div class="l0-subtabs">
-              <button class="l0-subtab active" id="btn-l0-tab-history" type="button">日频因果历史序列 (PIT)</button>
-              <button class="l0-subtab" id="btn-l0-tab-snapshots" type="button">不可篡改快照留档日志 (Append-Only)</button>
+        <!-- 子面板 1：全球尾部与流动性期限 -->
+        <div id="frm-panel-TAIL" role="tabpanel" aria-labelledby="tab-frm-TAIL" class="stack">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">跨资产尾部预期亏空对比：正态 EWMA vs 条件 GARCH-EVT vs FRTB 流动性调整敞口</h2>
+                <span class="card-sub">Ref: Artzner (1999) / RiskMetrics (1996) / McNeil &amp; Frey (2000) / BCBS d457 · 悬停看数值，点击柱子钻取单顶点历史</span>
+              </div>
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                <select class="select" id="tail-bucket-filter" name="tail_bucket_filter" aria-label="按资产桶筛选顶点" style="width:150px;">
+                  <option value="ALL">全部 6 大资产桶</option>
+                  <option value="US_EQUITY">US_EQUITY</option>
+                  <option value="GLOBAL_EQUITY">GLOBAL_EQUITY</option>
+                  <option value="US_RATES">US_RATES</option>
+                  <option value="GLOBAL_CREDIT">GLOBAL_CREDIT</option>
+                  <option value="FX">FX</option>
+                  <option value="COMMODITY">COMMODITY</option>
+                </select>
+                <select class="select" id="tail-sort-select" name="tail_sort_select" aria-label="顶点排序方式" style="width:165px;">
+                  <option value="default">默认 6 桶顺序</option>
+                  <option value="evt_es">按 GARCH-EVT ES 降序</option>
+                  <option value="frtb">按 FRTB LH-ES 降序</option>
+                  <option value="gap">按正态低估缺口降序</option>
+                  <option value="hill">按 Hill 幂律 α 升序</option>
+                </select>
+              </div>
             </div>
-            <span class="card-sub mono" id="l0-table-count">共 0 条记录</span>
+            <div class="svg-chart-stage">
+              <div class="chart-legend">
+                <span><span class="legend-swatch" style="background:#38bdf8;"></span>RiskMetrics 正态 EWMA 97.5% ES (1d)</span>
+                <span><span class="legend-swatch" style="background:#f97316;"></span>条件 GARCH-EVT 97.5% ES (1d)</span>
+                <span><span class="legend-swatch" style="background:#ef4444;"></span>FRTB 流动性期限调整 ES (LH=10..120d)</span>
+              </div>
+              <svg class="svg-chart-el" id="tail-bar-svg" viewBox="0 0 980 296" role="img" aria-label="跨资产尾部预期亏空对比柱状图"></svg>
+            </div>
           </div>
 
-          <div id="l0-panel-history">
-            <div class="data-table-wrap">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">全球风险因子顶点 (Vertices) 尾部算子与 Rama Cont 典型化事实诊断矩阵</h2>
+                <span class="card-sub">Ref: Rama Cont (2001) — Heavy Tails (2 &lt; α &lt; 5) &amp; Leverage Effect · 点击任意行查看该顶点历史演化</span>
+              </div>
+              <span class="card-sub mono" id="tail-vertex-count">加载中...</span>
+            </div>
+            <div class="data-table-wrap" tabindex="0" role="region" aria-label="风险顶点尾部诊断矩阵">
               <table class="data-table">
                 <thead>
                   <tr>
-                    <th>观测日</th>
-                    <th>PIT 发布时刻</th>
-                    <th>体制</th>
-                    <th>压力分</th>
-                    <th>5d 斜率</th>
-                    <th>全局乘数</th>
-                    <th>SPY 1D ES</th>
-                    <th>VIX/3M</th>
-                    <th>MOVE</th>
-                    <th>HY OAS</th>
-                    <th>美元净流动(B)</th>
-                    <th>PCA 吸收率</th>
-                    <th>套息压力</th>
+                    <th>标的</th><th>名称 / 类别</th><th>FRTB LH</th><th>日条件波动率</th><th>EWMA ES</th><th>GARCH-EVT ES</th><th>正态低估缺口</th><th>FRTB LH-ES</th><th>GPD ξ</th><th>偏度</th><th>超额峰度</th><th>Hill 幂律 α</th><th>杠杆相关</th><th>算核/状态</th>
                   </tr>
                 </thead>
-                <tbody id="l0-history-tbody">
-                  <tr><td colspan="13" class="card-sub">等待加载全球风险历史数据...</td></tr>
+                <tbody id="tail-matrix-tbody">
+                  <tr><td colspan="14" class="card-sub">等待加载 24 风险顶点矩阵...</td></tr>
                 </tbody>
               </table>
             </div>
-            <div class="pagination-bar">
-              <span id="l0-page-info">第 1 页</span>
-              <div style="display:flex;gap:6px;">
-                <button class="btn btn-sm" id="btn-l0-prev" type="button">← 上一页</button>
-                <button class="btn btn-sm" id="btn-l0-next" type="button">下一页 →</button>
+          </div>
+        </div>
+
+        <!-- 子面板 2：跨市场传染与矩阵降噪 -->
+        <div id="frm-panel-CONTAGION" role="tabpanel" aria-labelledby="tab-frm-CONTAGION" class="stack" hidden>
+          <div class="kpi-grid">
+            <div class="kpi-card"><div class="kpi-top"><span>Ledoit-Wolf 收缩强度 δ</span><span class="badge blue">降噪协方差</span></div><div class="kpi-value mono" id="ctg-shrinkage">--</div><div class="kpi-foot">最优常数相关目标压缩权重</div></div>
+            <div class="kpi-card"><div class="kpi-top"><span>矩阵条件数降噪</span><span class="badge green">数值稳定</span></div><div class="kpi-value mono" id="ctg-cond">--</div><div class="kpi-foot">样本条件数 → 压缩后条件数</div></div>
+            <div class="kpi-card"><div class="kpi-top"><span>Student t-Copula 自由度 ν</span><span class="badge amber">左尾厚尾</span></div><div class="kpi-value mono" id="ctg-dof">--</div><div class="kpi-foot">ν 越小代表极端联合崩盘越剧烈</div></div>
+            <div class="kpi-card"><div class="kpi-top"><span>PCA 全球吸收率</span><span class="badge red">耦合度</span></div><div class="kpi-value mono" id="ctg-abs">--</div><div class="kpi-foot">前主成分吸收的跨市场方差占比</div></div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-header"><h2 class="card-title">Ledoit-Wolf 压缩线性相关矩阵 Σ*</h2><span class="card-sub">蓝=正相关 · 橙=负相关 · 悬停读值</span></div>
+              <div class="heatmap-wrap"><svg class="heatmap-svg" id="ctg-corr-svg" viewBox="0 0 480 480" role="img" aria-label="Ledoit-Wolf 压缩线性相关矩阵"></svg></div>
+            </div>
+            <div class="card">
+              <div class="card-header"><h2 class="card-title">Student t-Copula 极端下尾传染系数矩阵 λ_L</h2><span class="card-sub">红越深=危机同步崩盘概率越高</span></div>
+              <div class="heatmap-wrap"><svg class="heatmap-svg" id="ctg-tail-svg" viewBox="0 0 480 480" role="img" aria-label="Student t-Copula 极端下尾传染矩阵"></svg></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header"><h2 class="card-title">跨资产系统耦合度演化：滚动主成分吸收率 (Absorption Ratio)</h2><span class="card-sub">Kritzman et al. (2011) 系统脆弱性领先指标</span></div>
+            <div class="svg-chart-stage"><svg class="svg-chart-el" id="ctg-abs-svg" viewBox="0 0 900 220" role="img" aria-label="滚动 PCA 全球吸收率折线图"></svg></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header"><h2 class="card-title">核心跨市场极端传染预警对</h2><span class="card-sub">对比线性相关 ρ 与极端下尾 λ_L 的非线性传染溢价</span></div>
+            <div class="data-table-wrap" tabindex="0" role="region" aria-label="核心跨市场传染预警对表">
+              <table class="data-table">
+                <thead><tr><th>资产对</th><th>线性相关 ρ</th><th>极端下尾 λ_L</th><th>传染溢价 (λ_L − ρ)</th><th>风险等级</th></tr></thead>
+                <tbody id="ctg-pairs-tbody"><tr><td colspan="5" class="card-sub">加载中...</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- 子面板 3：G4 流动性 · SEC 个股/AI 重债信用雷达 -->
+        <div id="frm-panel-CREDIT" role="tabpanel" aria-labelledby="tab-frm-CREDIT" class="stack" hidden>
+          <div class="grid-3">
+            <div class="kpi-card"><div class="kpi-top"><span>美债 10Y-2Y / SOFR-EFFR</span><span class="badge blue">利率管道</span></div><div class="kpi-value mono"><span id="cr-10y2y">--</span> / <span id="cr-sofr">--</span></div><div class="kpi-foot">曲线倒挂与货币市场资金摩擦</div></div>
+            <div class="kpi-card"><div class="kpi-top"><span>BTP-Bund / Fed SWPT</span><span class="badge amber">欧债 &amp; 离岸美元</span></div><div class="kpi-value mono"><span id="cr-btp">--</span> / <span id="cr-swpt">--</span></div><div class="kpi-foot">欧元区碎片化与离岸美元互换抽水</div></div>
+            <div class="kpi-card"><div class="kpi-top"><span>SIMM 挤压 / 错向相关 60d</span><span class="badge red">保证金压力</span></div><div class="kpi-value mono"><span id="cr-simm">--</span> · <span id="cr-wwr">--</span></div><div class="kpi-foot">衍生品追加保证金与错向风险</div></div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-header"><h2 class="card-title">美国国债收益率曲线（当前 vs 1 个月前）</h2><span class="card-sub">蓝实线=当前 · 灰虚线=1M前</span></div>
+              <div class="svg-chart-stage"><svg class="svg-chart-el" id="cr-curve-svg" viewBox="0 0 900 220" role="img" aria-label="美债收益率曲线对比图"></svg></div>
+            </div>
+            <div class="card">
+              <div class="card-header"><h2 class="card-title">US HY OAS vs 区域银行 KRE 违约距离演化</h2><span class="card-sub">橙=US HY OAS (%) · 绿=KRE Distance-to-Default</span></div>
+              <div class="svg-chart-stage"><svg class="svg-chart-el" id="cr-liq-svg" viewBox="0 0 900 220" role="img" aria-label="高收益债利差与区域银行违约距离演化图"></svg></div>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-header"><h2 class="card-title">G4 主权 10Y 锚点与美债利差</h2><span class="card-sub">跨国利率套息基差</span></div>
+              <div class="data-table-wrap" tabindex="0" role="region" aria-label="G4 主权 10Y 锚点表">
+                <table class="data-table">
+                  <thead><tr><th>国家/地区</th><th>期限</th><th>收益率</th><th>相对美债 10Y</th></tr></thead>
+                  <tbody id="cr-sovereign-tbody"><tr><td colspan="4" class="card-sub">加载中...</td></tr></tbody>
+                </table>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-header"><h2 class="card-title">Merton (1974) 结构化板块信用雷达</h2><span class="card-sub">KRE / XLF / XLRE / BIZD / IWM / XLE</span></div>
+              <div class="data-table-wrap" tabindex="0" role="region" aria-label="Merton 结构化板块信用雷达表">
+                <table class="data-table">
+                  <thead><tr><th>标的</th><th>板块</th><th>权益波动</th><th>隐含资产波动</th><th>违约距离 DD</th><th>1Y 隐含 PD</th><th>DD 1Y 变动</th><th>状态</th></tr></thead>
+                  <tbody id="cr-merton-tbody"><tr><td colspan="8" class="card-sub">加载中...</td></tr></tbody>
+                </table>
               </div>
             </div>
           </div>
 
-          <div id="l0-panel-snapshots" class="hidden">
-            <div class="data-table-wrap">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">SEC EDGAR XBRL 个股 / AI 重债主体信用雷达（广义含租赁负债 + CreditGrades 跳跃）</h2>
+                <span class="card-sub">支持输入任意美股代码实时按需穿透计算（经后端白名单代理调用 :8703）</span>
+              </div>
+              <div style="display:flex;gap:6px;align-items:center;">
+                <input type="text" class="input mono" id="credit-lookup-symbol" name="credit_lookup_symbol" aria-label="输入美股代码进行 SEC 信用穿透查询" placeholder="如 ORCL / NVDA / MSFT" style="width:180px;" />
+                <button type="button" class="btn btn-primary btn-sm" id="btn-credit-lookup">穿透测算</button>
+              </div>
+            </div>
+            <div id="credit-lookup-result" style="margin-bottom:10px;"></div>
+            <div class="data-table-wrap" tabindex="0" role="region" aria-label="SEC 个股与 AI 重债主体信用雷达表">
               <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>留档 ID</th>
-                    <th>采集时间 (CST)</th>
-                    <th>Snapshot Hash</th>
-                    <th>可信度</th>
-                    <th>体制变迁</th>
-                    <th>压力分</th>
-                    <th>全局乘数</th>
-                    <th>建议停机</th>
-                    <th>触发来源</th>
-                  </tr>
-                </thead>
-                <tbody id="l0-snapshots-tbody">
-                  <tr><td colspan="9" class="card-sub">等待加载不可篡改快照日志...</td></tr>
-                </tbody>
+                <thead><tr><th>代码</th><th>主体</th><th>赛道</th><th>广义总债</th><th>FCF/总债</th><th>利息保障</th><th>跳跃 DD</th><th>5Y PD</th><th>合成 5Y CDS</th><th>隐含评级</th><th>状态</th></tr></thead>
+                <tbody id="cr-watchlist-tbody"><tr><td colspan="11" class="card-sub">加载中...</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- 子面板 4：CVaR 优化沙盒 · 前瞻冲击与 SR 26-2 回测 -->
+        <div id="frm-panel-SANDBOX" role="tabpanel" aria-labelledby="tab-frm-SANDBOX" class="stack" hidden>
+          <div class="kpi-grid">
+            <div class="kpi-card"><div class="kpi-top"><span>组合 1D GARCH-EVT ES</span><span class="badge amber">97.5%</span></div><div class="kpi-value mono" id="sb-es-evt">--</div><div class="kpi-foot">当前权重组合日频尾部风险</div></div>
+            <div class="kpi-card"><div class="kpi-top"><span>FRTB 流动性期限调整 ES</span><span class="badge red">BCBS d457</span></div><div class="kpi-value mono" id="sb-es-frtb">--</div><div class="kpi-foot">叠加各资产 10d~120d LH</div></div>
+            <div class="kpi-card"><div class="kpi-top"><span>分散化红利 / LH 乘数</span><span class="badge green">组合效应</span></div><div class="kpi-value mono" id="sb-div">--</div><div class="kpi-foot">相对独立 ES 之和的收敛比例</div></div>
+            <div class="kpi-card"><div class="kpi-top"><span>CVaR 降幅 &amp; DSR</span><span class="badge blue">凸优化</span></div><div class="kpi-value mono" id="sb-cvar-red">--</div><div class="kpi-foot">Rockafellar-Uryasev &amp; 防过拟合</div></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">事前风控沙盒 (Ex-ante Risk Control)：自定义持仓权重与 CVaR 凸优化求解</h2>
+                <span class="card-sub">修改权重与单资产上限后提交，经 :8710 审计代理调用 :8703 实时重算优化权重、压力重演与 99% VaR 回测</span>
+              </div>
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                <label class="form-label" for="sb-max-cap" style="margin:0;">单资产上限</label>
+                <input type="number" step="0.05" min="0.1" max="1" value="0.35" class="input mono" id="sb-max-cap" name="sb_max_cap" style="width:82px;" />
+                <label class="form-label" for="sb-num-trials" style="margin:0;">试验次数(DSR)</label>
+                <input type="number" step="1" min="2" max="5000" value="25" class="input mono" id="sb-num-trials" name="sb_num_trials" style="width:86px;" />
+                <button type="button" class="btn btn-primary btn-sm" id="btn-sandbox-run">▶ 运行 CVaR 凸优化与回测</button>
+              </div>
+            </div>
+            <div class="sandbox-weight-grid" id="sandbox-weight-grid"></div>
+            <div class="card-sub" id="sandbox-status-msg" style="margin-top:8px;"></div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-header"><h2 class="card-title">Rockafellar-Uryasev 凸优化前后权重对比</h2></div>
+              <div class="data-table-wrap" tabindex="0" role="region" aria-label="CVaR 优化前后权重对比表">
+                <table class="data-table">
+                  <thead><tr><th>资产</th><th>输入权重</th><th>CVaR 最优权重</th><th>调整变动</th></tr></thead>
+                  <tbody id="sb-weights-tbody"><tr><td colspan="4" class="card-sub">加载中...</td></tr></tbody>
+                </table>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-header"><h2 class="card-title">前瞻反事实冲击推演</h2><span class="card-sub">日债套息踩踏 / 能源二次通胀 / AI 重债信贷冻结</span></div>
+              <div class="data-table-wrap" tabindex="0" role="region" aria-label="前瞻反事实冲击表">
+                <table class="data-table">
+                  <thead><tr><th>前瞻冲击情景</th><th>当前组合 PnL</th><th>优化后 PnL</th><th>防损改善</th></tr></thead>
+                  <tbody id="sb-shocks-tbody"><tr><td colspan="4" class="card-sub">加载中...</td></tr></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header"><h2 class="card-title">历史危机情景压力重演</h2></div>
+            <div class="data-table-wrap" tabindex="0" role="region" aria-label="历史危机情景压力重演表">
+              <table class="data-table">
+                <thead><tr><th>历史危机情景</th><th>当前累计收益</th><th>优化后累计收益</th><th>当前最大回撤</th><th>优化后最大回撤</th></tr></thead>
+                <tbody id="sb-replays-tbody"><tr><td colspan="5" class="card-sub">加载中...</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">Fed SR 26-2 结果验证 (Outcomes Analysis)：99% VaR 穿透回测</h2>
+              <span class="card-sub mono" id="sb-bt-summary">加载中...</span>
+            </div>
+            <div class="svg-chart-stage"><svg class="svg-chart-el" id="sb-bt-svg" viewBox="0 0 900 220" role="img" aria-label="99% VaR 穿透回测折线图"></svg></div>
+          </div>
+        </div>
+
+        <!-- 子面板 5：历史记录与跨期对比 (PIT & Append-Only) -->
+        <div id="frm-panel-HISTORY" role="tabpanel" aria-labelledby="tab-frm-HISTORY" class="stack" hidden>
+          <div class="grid-3">
+            <div class="kpi-card"><div class="kpi-top"><span>因果日频历史覆盖</span><span class="badge green">零前视 PIT</span></div><div class="kpi-value mono" id="hist-kpi-days">--</div><div class="kpi-foot" id="hist-kpi-range">-- ~ --</div></div>
+            <div class="kpi-card"><div class="kpi-top"><span>轻量快照日志 (Append-Only)</span><span class="badge amber">不可篡改</span></div><div class="kpi-value mono" id="hist-kpi-snaps">--</div><div class="kpi-foot" id="hist-kpi-trans">体制跳变 -- 次</div></div>
+            <div class="kpi-card"><div class="kpi-top"><span>全量风险模型快照</span><span class="badge blue">V4.0 归档</span></div><div class="kpi-value mono" id="hist-kpi-modelsnaps">--</div><div class="kpi-foot">含 24 顶点 / 传染 / 信用 / 十席截面</div></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">全球系统性风险压力分历史走势 (0–100 · 等比交互走势)</h2>
+              <span class="card-sub mono" id="l0-chart-meta">警戒线：38 FRAGILE · 55 STRESS · 75 CRISIS · 悬停读取任意交易日</span>
+            </div>
+            <div class="regime-pill-bar" id="l0-regime-pills"></div>
+            <div class="l0-toolbar">
+              <div class="l0-range-group" id="l0-range-group">
+                <button class="l0-range-btn" type="button" data-days="30">30D</button>
+                <button class="l0-range-btn" type="button" data-days="90">90D</button>
+                <button class="l0-range-btn active" type="button" data-days="180">180D</button>
+                <button class="l0-range-btn" type="button" data-days="365">1Y</button>
+                <button class="l0-range-btn" type="button" data-days="2500">全量(2019+)</button>
+              </div>
+              <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+                <select class="select" id="l0-filter-regime" name="l0_filter_regime" aria-label="按全球风险体制筛选" style="width:130px;">
+                  <option value="ALL">全部体制</option>
+                  <option value="NORMAL">NORMAL</option>
+                  <option value="FRAGILE">FRAGILE</option>
+                  <option value="STRESS">STRESS</option>
+                  <option value="CRISIS">CRISIS</option>
+                </select>
+                <input type="date" class="input" id="l0-filter-start" name="l0_filter_start" aria-label="筛选起始日期" style="width:142px;" />
+                <input type="date" class="input" id="l0-filter-end" name="l0_filter_end" aria-label="筛选结束日期" style="width:142px;" />
+                <button class="btn btn-sm" id="btn-l0-apply-filter" type="button">筛选</button>
+                <button class="btn btn-sm" id="btn-l0-reset-filter" type="button">重置</button>
+                <a class="btn btn-sm" id="link-l0-export-csv" href="/api/l0/history/export.csv?days=180" target="_blank" rel="noopener noreferrer">⬇ 导出 CSV</a>
+              </div>
+            </div>
+            <div class="svg-chart-stage">
+              <svg class="svg-chart-el" id="l0-chart-svg" viewBox="0 0 940 230" role="img" aria-label="全球系统性风险压力分历史走势图"></svg>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div class="l0-subtabs">
+                <button class="l0-subtab active" id="btn-l0-tab-history" type="button">日频因果历史序列 (PIT)</button>
+                <button class="l0-subtab" id="btn-l0-tab-snapshots" type="button">轻量不可篡改快照日志</button>
+                <button class="l0-subtab" id="btn-l0-tab-modelsnaps" type="button">全量模型快照与跨期 Diff</button>
+              </div>
+              <span class="card-sub mono" id="l0-table-count">共 0 条记录</span>
+            </div>
+
+            <div id="l0-panel-history">
+              <div class="data-table-wrap" tabindex="0" role="region" aria-label="L0 日频因果历史表">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>观测日</th><th>PIT 发布时刻</th><th>体制</th><th>压力分</th><th>5d 斜率</th><th>全局乘数</th><th>SPY 1D ES</th><th>VIX/3M</th><th>MOVE</th><th>HY OAS</th><th>美元净流动(B)</th><th>PCA 吸收率</th><th>套息压力</th>
+                    </tr>
+                  </thead>
+                  <tbody id="l0-history-tbody">
+                    <tr><td colspan="13" class="card-sub">等待加载全球风险历史数据...</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <div class="pagination-bar">
+                <span id="l0-page-info">第 1 页</span>
+                <div style="display:flex;gap:6px;">
+                  <button class="btn btn-sm" id="btn-l0-prev" type="button">← 上一页</button>
+                  <button class="btn btn-sm" id="btn-l0-next" type="button">下一页 →</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="l0-panel-snapshots" class="hidden">
+              <div class="data-table-wrap" tabindex="0" role="region" aria-label="L0 不可篡改快照日志表">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>留档 ID</th><th>采集时间 (CST)</th><th>Snapshot Hash</th><th>可信度</th><th>体制变迁</th><th>压力分</th><th>全局乘数</th><th>建议停机</th><th>触发来源</th>
+                    </tr>
+                  </thead>
+                  <tbody id="l0-snapshots-tbody">
+                    <tr><td colspan="9" class="card-sub">等待加载不可篡改快照日志...</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div id="l0-panel-modelsnaps" class="hidden stack">
+              <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+                <label class="form-label" for="diff-left-id" style="margin:0;">基期快照</label>
+                <select class="select mono" id="diff-left-id" name="diff_left_id" style="width:240px;"></select>
+                <label class="form-label" for="diff-right-id" style="margin:0;">对比期快照</label>
+                <select class="select mono" id="diff-right-id" name="diff_right_id" style="width:240px;"></select>
+                <button type="button" class="btn btn-primary btn-sm" id="btn-run-snapshot-diff">⇄ 执行跨期 Diff 对比</button>
+              </div>
+              <div id="diff-result-box"></div>
+              <div class="data-table-wrap" tabindex="0" role="region" aria-label="全量风险模型快照归档表">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>快照 ID</th><th>归档时间 (CST)</th><th>Snapshot Hash</th><th>体制</th><th>压力分 (5d)</th><th>全局乘数</th><th>覆盖规模</th><th>触发来源</th><th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="l0-modelsnaps-tbody">
+                    <tr><td colspan="9" class="card-sub">等待加载全量模型快照...</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 子面板 6：全栈团队风险数据模型 (10 席共享/差异化) -->
+        <div id="frm-panel-SEATS" role="tabpanel" aria-labelledby="tab-frm-SEATS" class="stack" hidden>
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">全栈团队统一风险数据模型 (GlobalRiskModelV1) — 共享公共基底 × 十席差异化采集</h2>
+                <span class="card-sub">全队 10 席强制对齐同一份 Snapshot #hash 与 L0 公共底座，同时各自按职责通过确定性投影 API 采集高信噪比专项风险维度</span>
+              </div>
+              <span class="badge blue mono">Schema: risk_model_v1</span>
+            </div>
+            <div class="seat-slice-grid" id="seats-shared-core-pills"></div>
+          </div>
+
+          <div class="seat-matrix-layout">
+            <div class="card">
+              <div class="card-header" style="margin-bottom:8px;"><h2 class="card-title">选择席位 (10 席)</h2><span class="card-sub">NUC 7 + Mac 3</span></div>
+              <div class="seat-selector-list" id="seats-selector-list"></div>
+            </div>
+            <div class="seat-detail-box" id="seats-detail-box">
+              <div class="card-sub">正在加载 10 席风险数据模型投影...</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">全栈「风险维度 × 10 席」共享与差异化采集覆盖矩阵</h2>
+              <span class="card-sub"><span class="cov-dot-shared">● 全员共享</span> · <span class="cov-dot-spec">◆ 席位专采分析</span> · 点击席位表头直达该席详情</span>
+            </div>
+            <div class="data-table-wrap" tabindex="0" role="region" aria-label="十席风险数据模型覆盖对照矩阵">
+              <table class="data-table">
+                <thead id="seats-coverage-thead"></thead>
+                <tbody id="seats-coverage-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- 子面板 7：CISA 合规 · 数据血缘与模型治理 -->
+        <div id="frm-panel-SECURITY" role="tabpanel" aria-labelledby="tab-frm-SECURITY" class="stack" hidden>
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">CISA 运行时安全基线与模型治理 (SR 26-2)</h2>
+                <span class="card-sub">校验 Global FRM (:8703) 非 root 运行、只读配置、Token 守卫与数据供应链鲜度</span>
+              </div>
+              <button type="button" class="btn btn-primary btn-sm" id="btn-sec-open-sr26">查看 SR 26-2 14 项模型台账</button>
+            </div>
+            <div class="seat-slice-grid" id="sec-checks-grid"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header"><h2 class="card-title">外部数据供应链血缘与鲜度审计 (Data Lineage &amp; Vintage)</h2></div>
+            <div class="data-table-wrap" tabindex="0" role="region" aria-label="数据供应链血缘审计表">
+              <table class="data-table">
+                <thead><tr><th>数据源</th><th>类别</th><th>状态</th><th>序列数</th><th>最新日期</th><th>延迟</th><th>明细</th></tr></thead>
+                <tbody id="sec-lineage-tbody"><tr><td colspan="7" class="card-sub">加载中...</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header"><h2 class="card-title">不可篡改安全与模型降级审计流 (Append-Only)</h2></div>
+            <div class="data-table-wrap" tabindex="0" role="region" aria-label="不可篡改安全审计事件表">
+              <table class="data-table">
+                <thead><tr><th>时间戳 (UTC)</th><th>级别</th><th>分类</th><th>事件</th><th>说明</th></tr></thead>
+                <tbody id="sec-audit-tbody"><tr><td colspan="5" class="card-sub">加载中...</td></tr></tbody>
               </table>
             </div>
           </div>
@@ -348,8 +685,8 @@
               </div>
               <div class="form-row">
                 <div class="form-group">
-                  <label class="form-label">目标席位</label>
-                  <select class="select" id="mac-llm-role">
+                  <label class="form-label" for="mac-llm-role">目标席位</label>
+                  <select class="select" id="mac-llm-role" name="mac_llm_role">
                     <option value="all">全部 3 席 (researcher + constructor + quantdev)</option>
                     <option value="researcher">researcher (:8651 策略研究)</option>
                     <option value="constructor">constructor (:8652 组合构建)</option>
@@ -357,8 +694,8 @@
                   </select>
                 </div>
                 <div class="form-group">
-                  <label class="form-label">快捷模型预设</label>
-                  <select class="select" id="mac-llm-preset">
+                  <label class="form-label" for="mac-llm-preset">快捷模型预设</label>
+                  <select class="select" id="mac-llm-preset" name="mac_llm_preset">
                     <option value="gemini-neon-high">Gemini 4 Neon (High · 当前默认)</option>
                     <option value="gemini-neon-xhigh">Gemini 4 Neon (XHigh · 深度推理)</option>
                     <option value="gemini-carbon-high">Gemini 4 Carbon (High)</option>
@@ -371,8 +708,8 @@
               </div>
               <div class="form-row" id="mac-llm-custom-row">
                 <div class="form-group">
-                  <label class="form-label">Provider</label>
-                  <select class="select mono" id="mac-llm-provider">
+                  <label class="form-label" for="mac-llm-provider">Provider</label>
+                  <select class="select mono" id="mac-llm-provider" name="mac_llm_provider">
                     <option value="google-ai-ultra">google-ai-ultra</option>
                     <option value="gemini">gemini</option>
                     <option value="openai-api">openai-api (oMLX)</option>
@@ -380,8 +717,8 @@
                   </select>
                 </div>
                 <div class="form-group">
-                  <label class="form-label">模型 ID</label>
-                  <select class="select mono" id="mac-llm-model">
+                  <label class="form-label" for="mac-llm-model">模型 ID</label>
+                  <select class="select mono" id="mac-llm-model" name="mac_llm_model">
                     <option value="gemini-4-neon">gemini-4-neon</option>
                     <option value="gemini-4-carbon">gemini-4-carbon</option>
                     <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
@@ -393,8 +730,8 @@
                   </select>
                 </div>
                 <div class="form-group">
-                  <label class="form-label">思考深度</label>
-                  <select class="select mono" id="mac-llm-effort">
+                  <label class="form-label" for="mac-llm-effort">思考深度</label>
+                  <select class="select mono" id="mac-llm-effort" name="mac_llm_effort">
                     <option value="high">high</option>
                     <option value="xhigh">xhigh</option>
                     <option value="medium">medium</option>
@@ -579,14 +916,14 @@
                 <span class="badge blue">Webhook</span>
               </div>
               <div class="form-group">
-                <label class="form-label">目标策略 ID</label>
-                <select class="select" id="wf06-strategy-select"></select>
+                <label class="form-label" for="wf06-strategy-select">目标策略 ID</label>
+                <select class="select" id="wf06-strategy-select" name="wf06_strategy_id"></select>
               </div>
               <div class="form-group">
-                <label class="form-label">研究说明 / 评审备注</label>
-                <input class="input" id="wf06-report-text" value="由 Quant Team 全栈指挥中心发起 G4 投委会四方评审与黑匣子存证。" />
+                <label class="form-label" for="wf06-report-text">研究说明 / 评审备注</label>
+                <input class="input" id="wf06-report-text" name="wf06_report_text" value="由 Quant Team 全栈指挥中心发起 G4 投委会四方评审与黑匣子存证。" />
               </div>
-              <button class="btn btn-primary" id="btn-run-wf06">▶ 立即发起 WF-06 投委会评审</button>
+              <button class="btn btn-primary" id="btn-run-wf06" type="button">▶ 立即发起 WF-06 投委会评审</button>
             </div>
 
             <div class="node-panel">
@@ -596,12 +933,12 @@
               </div>
               <div class="form-row">
                 <div class="form-group">
-                  <label class="form-label">策略 ID / 主题标识</label>
-                  <input class="input mono" id="wf09-strategy-id" value="xau_research_web" />
+                  <label class="form-label" for="wf09-strategy-id">策略 ID / 主题标识</label>
+                  <input class="input mono" id="wf09-strategy-id" name="wf09_strategy_id" value="xau_research_web" />
                 </div>
                 <div class="form-group">
-                  <label class="form-label">目标 Mac 角色</label>
-                  <select class="select" id="wf09-agent">
+                  <label class="form-label" for="wf09-agent">目标 Mac 角色</label>
+                  <select class="select" id="wf09-agent" name="wf09_agent">
                     <option value="researcher">researcher (策略研究)</option>
                     <option value="constructor">constructor (组合构建)</option>
                     <option value="quantdev">quantdev (策略编码)</option>
@@ -609,10 +946,10 @@
                 </div>
               </div>
               <div class="form-group">
-                <label class="form-label">任务描述</label>
-                <input class="input" id="wf09-task" value="请用三句话总结黄金突破策略在美盘高波动时段的假突破过滤思路。" />
+                <label class="form-label" for="wf09-task">任务描述</label>
+                <input class="input" id="wf09-task" name="wf09_task" value="请用三句话总结黄金突破策略在美盘高波动时段的假突破过滤思路。" />
               </div>
-              <button class="btn" id="btn-run-wf09">＋ 投递任务至 WF-09 队列</button>
+              <button class="btn" id="btn-run-wf09" type="button">＋ 投递任务至 WF-09 队列</button>
             </div>
           </div>
         </div>
@@ -635,8 +972,8 @@
             </div>
             <div class="form-row">
               <div class="form-group">
-                <label class="form-label">测试目标节点</label>
-                <select class="select" id="smoke-target">
+                <label class="form-label" for="smoke-target">测试目标节点</label>
+                <select class="select" id="smoke-target" name="smoke_target">
                   <option value="mac_omlx">Mac 研发席位 (默认 Gemini 4 Neon High)</option>
                   <option value="validator">NUC validator (deepseek-reasoner)</option>
                   <option value="risk">NUC risk (deepseek-reasoner)</option>
@@ -646,8 +983,8 @@
                 </select>
               </div>
               <div class="form-group">
-                <label class="form-label">压测轮次 (1–30)</label>
-                <input type="number" class="input mono" id="smoke-rounds" value="5" min="1" max="30" />
+                <label class="form-label" for="smoke-rounds">压测轮次 (1–30)</label>
+                <input type="number" class="input mono" id="smoke-rounds" name="smoke_rounds" value="5" min="1" max="30" />
               </div>
             </div>
             <button class="btn btn-primary" id="btn-run-smoke">▶ 运行 Tool Calling 冒烟压测</button>
@@ -712,12 +1049,12 @@
 
           <div class="form-row" style="align-items:flex-end;">
             <div class="form-group">
-              <label class="form-label">诊断校验品种（留空自动读取 symbol_registry 活跃池）</label>
-              <input type="text" class="input mono" id="hk-diag-symbols" value="" placeholder="留空自动读取活跃池，或手动填逗号分隔品种" />
+              <label class="form-label" for="hk-diag-symbols">诊断校验品种（留空自动读取 symbol_registry 活跃池）</label>
+              <input type="text" class="input mono" id="hk-diag-symbols" name="hk_diag_symbols" value="" placeholder="留空自动读取活跃池，或手动填逗号分隔品种" />
             </div>
             <div class="form-group" style="display:flex;align-items:center;padding-bottom:8px;">
-              <label class="checkbox-row">
-                <input type="checkbox" id="hk-heal-force" />
+              <label class="checkbox-row" for="hk-heal-force">
+                <input type="checkbox" id="hk-heal-force" name="hk_heal_force" />
                 <span>缩短重连冷却至 5s（默认 15s 防风暴保护）</span>
               </label>
             </div>
@@ -760,16 +1097,16 @@ C:\Quant\p1_hk_bridge\start_bridge.ps1 -BindHost 100.84.210.46 -NucTailscaleIp 1
             </div>
             <div class="form-row">
               <div class="form-group">
-                <label class="form-label">目标品种</label>
-                <select class="select" id="backfill-symbol">
+                <label class="form-label" for="backfill-symbol">目标品种</label>
+                <select class="select" id="backfill-symbol" name="backfill_symbol">
                   <option value="">全部已注册品种</option>
                   <option value="XAUUSD-ECN">XAUUSD-ECN</option>
                   <option value="NAS100.">NAS100.</option>
                 </select>
               </div>
               <div class="form-group">
-                <label class="form-label">每周期拉取根数</label>
-                <input type="number" class="input mono" id="backfill-count" value="500" min="10" max="5000" />
+                <label class="form-label" for="backfill-count">每周期拉取根数</label>
+                <input type="number" class="input mono" id="backfill-count" name="backfill_count" value="500" min="10" max="5000" />
               </div>
             </div>
             <button class="btn btn-primary" id="btn-run-backfill">▶ 回补历史 K 线并更新点差基线</button>
@@ -819,8 +1156,8 @@ C:\Quant\p1_hk_bridge\start_bridge.ps1 -BindHost 100.84.210.46 -NucTailscaleIp 1
               <span class="badge mono">03_aaia_audit_runner.py</span>
             </div>
             <div class="form-group">
-              <label class="form-label">业务核查窗口（天，A1 始终全表验签）</label>
-              <input type="number" class="input mono" id="audit-days" value="30" min="1" max="365" />
+              <label class="form-label" for="audit-days">业务核查窗口（天，A1 始终全表验签）</label>
+              <input type="number" class="input mono" id="audit-days" name="audit_days" value="30" min="1" max="365" />
             </div>
             <div class="pill-row">
               <span class="badge green">A1 哈希链</span>
@@ -841,22 +1178,22 @@ C:\Quant\p1_hk_bridge\start_bridge.ps1 -BindHost 100.84.210.46 -NucTailscaleIp 1
             </div>
             <div class="form-row">
               <div class="form-group">
-                <label class="form-label">策略 ID（可选）</label>
-                <input class="input mono" id="exp-strategy-id" placeholder="如 xau_donchian_..." />
+                <label class="form-label" for="exp-strategy-id">策略 ID（可选）</label>
+                <input class="input mono" id="exp-strategy-id" name="exp_strategy_id" placeholder="如 xau_donchian_..." />
               </div>
               <div class="form-group">
-                <label class="form-label">Trace ID / Job ID（可选）</label>
-                <input class="input mono" id="exp-trace-id" placeholder="wf06_... 或 job_..." />
+                <label class="form-label" for="exp-trace-id">Trace ID / Job ID（可选）</label>
+                <input class="input mono" id="exp-trace-id" name="exp_trace_id" placeholder="wf06_... 或 job_..." />
               </div>
             </div>
             <div class="form-row">
               <div class="form-group">
-                <label class="form-label">日期 (CST)</label>
-                <input type="date" class="input" id="exp-date" />
+                <label class="form-label" for="exp-date">日期 (CST)</label>
+                <input type="date" class="input" id="exp-date" name="exp_date" />
               </div>
               <div class="form-group">
-                <label class="form-label">工作流过滤</label>
-                <select class="select" id="exp-workflow">
+                <label class="form-label" for="exp-workflow">工作流过滤</label>
+                <select class="select" id="exp-workflow" name="exp_workflow">
                   <option value="">全部工作流</option>
                   <option value="WF-06">WF-06 (投委会)</option>
                   <option value="WF-09">WF-09 (Mac研发)</option>
@@ -869,8 +1206,8 @@ C:\Quant\p1_hk_bridge\start_bridge.ps1 -BindHost 100.84.210.46 -NucTailscaleIp 1
               </div>
             </div>
             <div class="form-group">
-              <label class="checkbox-row">
-                <input type="checkbox" id="exp-ai-summary" />
+              <label class="checkbox-row" for="exp-ai-summary">
+                <input type="checkbox" id="exp-ai-summary" name="exp_ai_summary" />
                 <span>附带只读 AI 原文锚点摘要（默认关闭，防二次幻觉）</span>
               </label>
             </div>
@@ -927,25 +1264,25 @@ C:\Quant\p1_hk_bridge\start_bridge.ps1 -BindHost 100.84.210.46 -NucTailscaleIp 1
 
   <footer class="footer">
     <span>仅限 Tailscale 内网访问 · 零 docker.sock 挂载 · quant_app 最小特权隔离 · 所有触发参数严格白名单校验</span>
-    <span class="mono">Quant Team Ops Console V3</span>
+    <span class="mono">Quant Team Ops Console V4 · GlobalRiskModelV1</span>
   </footer>
 
-  <!-- 登录 Modal -->
+  <!-- 登录 Modal（遵循 Modern Web Guidance: 标准 <form> + label[for] + autocomplete） -->
   <div class="modal-backdrop hidden" id="login-modal">
-    <div class="modal-card" style="max-width:400px;">
+    <form class="modal-card" id="login-form" style="max-width:400px;">
       <h2 style="margin:0 0 6px;font-size:18px;">Human CIO 零信任登录</h2>
       <p class="card-sub" style="margin:0 0 16px;">请输入 NUC 控制台 .env 配置的认证账号与密码</p>
       <div class="form-group">
-        <label class="form-label">用户名</label>
-        <input class="input" id="login-user" value="cio" autocomplete="username" />
+        <label class="form-label" for="login-user">用户名</label>
+        <input class="input" id="login-user" name="username" value="cio" autocomplete="username" spellcheck="false" autocapitalize="off" required />
       </div>
       <div class="form-group">
-        <label class="form-label">密码</label>
-        <input type="password" class="input" id="login-pass" autocomplete="current-password" />
+        <label class="form-label" for="login-pass">密码</label>
+        <input type="password" class="input" id="login-pass" name="password" autocomplete="current-password" required />
       </div>
       <div id="login-error" class="danger-banner hidden"></div>
-      <button class="btn btn-primary" id="btn-do-login" style="width:100%;">认证并进入指挥中心</button>
-    </div>
+      <button type="submit" class="btn btn-primary" id="btn-do-login" style="width:100%;">认证并进入指挥中心</button>
+    </form>
   </div>
 
   <!-- CIO 终审签字二次确认 Modal -->
@@ -953,19 +1290,19 @@ C:\Quant\p1_hk_bridge\start_bridge.ps1 -BindHost 100.84.210.46 -NucTailscaleIp 1
     <div class="modal-card">
       <div class="card-header" style="margin-bottom:10px;">
         <h2 class="card-title" style="color:var(--red);">✍ 人类 CIO 终审签字（不可变写操作）</h2>
-        <button class="btn btn-sm" id="btn-close-signoff">关闭</button>
+        <button type="button" class="btn btn-sm" id="btn-close-signoff">关闭</button>
       </div>
       <div class="danger-banner">
         此操作将向 agent_decision_log 追加不可删除的 HITL_HUMAN 哈希链签字。请仔细核对策略与理由。
       </div>
       <div class="form-row">
         <div class="form-group">
-          <label class="form-label">目标策略 ID</label>
-          <select class="select" id="so-strategy-id"></select>
+          <label class="form-label" for="so-strategy-id">目标策略 ID</label>
+          <select class="select" id="so-strategy-id" name="so_strategy_id"></select>
         </div>
         <div class="form-group">
-          <label class="form-label">审批决定</label>
-          <select class="select" id="so-decision">
+          <label class="form-label" for="so-decision">审批决定</label>
+          <select class="select" id="so-decision" name="so_decision">
             <option value="reject">驳回 (reject)</option>
             <option value="approve">批准 (approve)</option>
           </select>
@@ -973,40 +1310,66 @@ C:\Quant\p1_hk_bridge\start_bridge.ps1 -BindHost 100.84.210.46 -NucTailscaleIp 1
       </div>
       <div class="form-row">
         <div class="form-group">
-          <label class="form-label">核准资金上限 USD（可选）</label>
-          <input type="number" class="input mono" id="so-capital-cap" placeholder="如 5000" min="0" />
+          <label class="form-label" for="so-capital-cap">核准资金上限 USD（可选）</label>
+          <input type="number" class="input mono" id="so-capital-cap" name="so_capital_cap" placeholder="如 5000" min="0" />
         </div>
         <div class="form-group">
-          <label class="form-label">关联 Trace ID（留空自动取最新 WF-06）</label>
-          <input class="input mono" id="so-trace-id" placeholder="可选" />
+          <label class="form-label" for="so-trace-id">关联 Trace ID（留空自动取最新 WF-06）</label>
+          <input class="input mono" id="so-trace-id" name="so_trace_id" placeholder="可选" />
         </div>
       </div>
       <div class="form-group">
-        <label class="form-label">决策理由（必填，永久写入黑匣子）</label>
-        <textarea class="textarea" id="so-reason" placeholder="请写明批准或驳回的具体风险/指标依据..."></textarea>
+        <label class="form-label" for="so-reason">决策理由（必填，永久写入黑匣子）</label>
+        <textarea class="textarea" id="so-reason" name="so_reason" placeholder="请写明批准或驳回的具体风险/指标依据..."></textarea>
       </div>
       <div class="form-group" style="display:flex;flex-direction:column;gap:8px;">
-        <label class="checkbox-row">
-          <input type="checkbox" id="so-promote-g5" />
+        <label class="checkbox-row" for="so-promote-g5">
+          <input type="checkbox" id="so-promote-g5" name="so_promote_g5" />
           <span>批准同时推进 strategy.stage 至 G5（模拟盘准入）</span>
         </label>
-        <label class="checkbox-row" style="color:var(--red);">
-          <input type="checkbox" id="so-override-veto" />
+        <label class="checkbox-row" for="so-override-veto" style="color:var(--red);">
+          <input type="checkbox" id="so-override-veto" name="so_override_veto" />
           <span>显式特批覆盖二防否决票（将在 AAIA 审计中标红 High 级复盘）</span>
         </label>
       </div>
       <div class="form-group">
-        <label class="form-label">二次确认口令（常规请输入 <code class="mono">CONFIRM</code>；勾选特批请输入 <code class="mono">OVERRIDE-VETO</code>）</label>
-        <input class="input mono" id="so-confirm-phrase" placeholder="输入 CONFIRM" />
+        <label class="form-label" for="so-confirm-phrase">二次确认口令（常规请输入 <code class="mono">CONFIRM</code>；勾选特批请输入 <code class="mono">OVERRIDE-VETO</code>）</label>
+        <input class="input mono" id="so-confirm-phrase" name="so_confirm_phrase" placeholder="输入 CONFIRM" />
       </div>
       <div id="signoff-error" class="danger-banner hidden"></div>
       <div style="display:flex;justify-content:flex-end;gap:10px;">
-        <button class="btn" id="btn-cancel-signoff">取消</button>
-        <button class="btn btn-danger" id="btn-submit-signoff">确认签署不可变 CIO 决议</button>
+        <button type="button" class="btn" id="btn-cancel-signoff">取消</button>
+        <button type="button" class="btn btn-danger" id="btn-submit-signoff">确认签署不可变 CIO 决议</button>
       </div>
     </div>
   </div>
 
-  <script src="/static/app.js?v=3.7"></script>
+  <!-- 原生 <dialog>：风险顶点/历史行/快照通用详情弹窗 -->
+  <dialog class="native-dialog" id="risk-detail-dialog" closedby="any" aria-labelledby="risk-detail-title">
+    <div class="dialog-head">
+      <h1 id="risk-detail-title">风险详情</h1>
+      <form method="dialog"><button type="submit" class="btn btn-sm" autofocus>关闭</button></form>
+    </div>
+    <div class="dialog-body" id="risk-detail-body"></div>
+  </dialog>
+
+  <!-- 原生 <dialog>：Fed SR 26-2 14 项模型治理台账抽屉 -->
+  <dialog class="native-dialog" id="sr26-models-dialog" closedby="any" aria-labelledby="sr26-models-title">
+    <div class="dialog-head">
+      <h1 id="sr26-models-title">Fed SR 26-2 模型风险治理清单 (Model Inventory)</h1>
+      <form method="dialog"><button type="submit" class="btn btn-sm" autofocus>关闭</button></form>
+    </div>
+    <div class="dialog-body">
+      <div class="sr26-split">
+        <div class="sr26-list" id="sr26-models-list"></div>
+        <div id="sr26-model-detail"></div>
+      </div>
+    </div>
+  </dialog>
+
+  <div class="svg-tooltip hidden" id="risk-svg-tooltip" aria-hidden="true"></div>
+
+  <script src="/static/risk_module.js?v=4.3"></script>
+  <script src="/static/app.js?v=4.3"></script>
 </body>
 </html>

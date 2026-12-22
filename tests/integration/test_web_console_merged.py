@@ -169,6 +169,74 @@ class TestWebConsoleMerged(unittest.TestCase):
         self.assertIn("A7 基础模型供应链统计与漂移监测", manual)
         self.assertNotIn("A3 模型供应链完整性", manual)
 
+    def test_v4_risk_control_plane_backend_and_frontend_contracts(self) -> None:
+        from unittest import mock
+
+        cfg_mod = _load_wc_module("config", "config.py")
+        jr = _load_wc_module("job_runner", "job_runner.py")
+        db_mod = _load_wc_module("test_wc_db_v4", "db_client.py")
+
+        # 1. CISA 脱敏覆盖新增 FRM_API_TOKEN 及新 DB 函数异常处理
+        self.assertNotIn("frm_write_secret_888", jr.redact_line("FRM_API_TOKEN=frm_write_secret_888"))
+        settings = cfg_mod.get_settings()
+        with mock.patch.object(db_mod, "run_psql_json", side_effect=RuntimeError("PGPASSWORD=pg_leak_v4 fail")):
+            r_snaps = db_mod.fetch_risk_model_snapshots(settings)
+            r_vert = db_mod.fetch_risk_vertex_history(settings, "SPY")
+        self.assertNotIn("pg_leak_v4", r_snaps.get("error", ""))
+        self.assertNotIn("pg_leak_v4", r_vert.get("error", ""))
+        with self.assertRaises(ValueError):
+            db_mod.fetch_risk_vertex_history(settings, "SPY; DROP TABLE x")
+
+        # 2. 后端包含 V4.0 全套 /api/risk-model/* 接口
+        main_src = (APP_DIR / "main.py").read_text(encoding="utf-8")
+        for route in (
+            "/api/risk-model/terminal",
+            "/api/risk-model/seats",
+            "/api/risk-model/seat/{seat_name}",
+            "/api/risk-model/snapshots",
+            "/api/risk-model/snapshots/diff",
+            "/api/risk-model/vertex/{symbol}/history",
+            "/api/risk-model/credit/{symbol}",
+            "/api/risk-model/portfolio/analyze",
+            "/api/jobs/frm_upstream_sync",
+        ):
+            self.assertIn(route, main_src, f"缺少 V4.0 后端路由: {route}")
+
+        # 3. 前端包含 7 大子面板、8 KPI 容器、原生 <dialog>、登录 <form>、v=4.0 且修复已知 Bug
+        html = (APP_DIR / "static" / "index.html").read_text(encoding="utf-8")
+        risk_js = (APP_DIR / "static" / "risk_module.js").read_text(encoding="utf-8")
+        app_js = (APP_DIR / "static" / "app.js").read_text(encoding="utf-8")
+
+        for panel_id in (
+            'id="frm-panel-TAIL"',
+            'id="frm-panel-CONTAGION"',
+            'id="frm-panel-CREDIT"',
+            'id="frm-panel-SANDBOX"',
+            'id="frm-panel-HISTORY"',
+            'id="frm-panel-SEATS"',
+            'id="frm-panel-SECURITY"',
+        ):
+            self.assertIn(panel_id, html, f"缺少风险模块子面板: {panel_id}")
+
+        self.assertIn('id="frm-kpi-grid-8"', html)
+        self.assertIn('id="overview-l0-card"', html)
+        self.assertIn('id="risk-detail-dialog"', html)
+        self.assertIn('id="sr26-models-dialog"', html)
+        self.assertIn('id="login-form"', html)
+        self.assertIn('styles.css?v=4.3', html)
+        self.assertIn('risk_module.js?v=4.3', html)
+        self.assertIn('app.js?v=4.3', html)
+        self.assertIn("GZipMiddleware", main_src)
+        self.assertIn("/api/risk-model/models", main_src)
+        css = (APP_DIR / "static" / "styles.css").read_text(encoding="utf-8")
+        self.assertIn("[hidden]", css)
+        self.assertIn("minmax(0, 1fr)", css)
+        self.assertNotIn('preserveAspectRatio="none"', html, "SVG 禁止使用 preserveAspectRatio=none 压扁变形")
+        self.assertNotIn('r.stress_slope_5d >= 0 ? "+" : ""', app_js, "旧版 null>=0 显示 +-- 的 Bug 必须清除")
+        self.assertIn("window.RiskControlModule", risk_js)
+        self.assertIn("window.QuantConsoleHost", app_js)
+        self.assertNotIn("parents[3]", main_src, "容器内 /app/main.py 深度不足 3 层，严禁硬索引 parents[3]")
+
 
 if __name__ == "__main__":
     unittest.main()

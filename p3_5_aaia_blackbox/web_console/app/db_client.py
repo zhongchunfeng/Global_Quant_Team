@@ -390,13 +390,20 @@ def fetch_l0_db_summary(settings: Settings) -> dict[str, Any]:
         count(*)::int AS total_snapshots,
         count(*) FILTER (WHERE regime_changed)::int AS regime_transitions
       FROM global_risk_snapshot_log
+    ),
+    latest_model_kpi AS (
+      SELECT kpi_metrics
+      FROM global_risk_model_snapshots
+      ORDER BY observed_at DESC, id DESC
+      LIMIT 1
     )
     SELECT json_build_object(
       'tables_ready', true,
       'history_meta', (SELECT row_to_json(hist_meta) FROM hist_meta),
       'latest_history', (SELECT row_data FROM latest_hist),
       'snapshot_meta', (SELECT row_to_json(snap_meta) FROM snap_meta),
-      'latest_snapshot', (SELECT snap_data FROM latest_snap)
+      'latest_snapshot', (SELECT snap_data FROM latest_snap),
+      'latest_model_kpi', (SELECT kpi_metrics FROM latest_model_kpi)
     )::text;
     """
     try:
@@ -542,3 +549,130 @@ def fetch_active_symbols(settings: Settings) -> list[str]:
     except Exception:
         pass
     return fallback
+
+
+def fetch_risk_model_snapshots(settings: Settings, limit: int = 50) -> dict[str, Any]:
+    """轻量列出 V4.0 全量风险模型只追加快照元信息（不拉取大 JSONB 载荷）。"""
+    lim = max(1, min(int(limit), 200))
+    sql = f"""
+    WITH items AS (
+      SELECT
+        id,
+        to_char(observed_at AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD HH24:MI:SS') AS observed_cst,
+        observed_at::text AS observed_at,
+        schema_version,
+        snapshot_hash,
+        data_mode,
+        data_trust_status,
+        regime,
+        composite_stress_score::float8 AS composite_stress_score,
+        stress_slope_5d::float8 AS stress_slope_5d,
+        global_position_scale::float8 AS global_position_scale,
+        trading_halt_recommended,
+        jsonb_array_length(COALESCE(tail_risks, '[]'::jsonb))::int AS vertex_count,
+        jsonb_array_length(COALESCE(credit_watchlist, '[]'::jsonb))::int AS watchlist_count,
+        trigger_source
+      FROM global_risk_model_snapshots
+      ORDER BY observed_at DESC, id DESC
+      LIMIT {lim}
+    )
+    SELECT json_build_object(
+      'tables_ready', true,
+      'total', (SELECT count(*)::int FROM global_risk_model_snapshots),
+      'snapshots', COALESCE((SELECT json_agg(row_to_json(items) ORDER BY items.id DESC) FROM items), '[]'::json)
+    )::text;
+    """
+    try:
+        return run_psql_json(settings, sql)
+    except Exception as exc:
+        return {"tables_ready": False, "total": 0, "snapshots": [], "error": redact_line(str(exc))}
+
+
+def fetch_risk_model_snapshot_detail(settings: Settings, snapshot_id: int | None = None) -> dict[str, Any] | None:
+    """按 ID（或最新一条）读取完整 V4.0 风险数据模型只追加快照载荷。"""
+    where_clause = f"WHERE id = {int(snapshot_id)}" if (snapshot_id is not None and int(snapshot_id) > 0) else ""
+    sql = f"""
+    SELECT row_to_json(t)::text FROM (
+      SELECT
+        id,
+        to_char(observed_at AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD HH24:MI:SS') AS observed_cst,
+        observed_at::text AS observed_at,
+        schema_version,
+        snapshot_hash,
+        data_mode,
+        data_trust_status,
+        regime,
+        composite_stress_score::float8 AS composite_stress_score,
+        stress_slope_5d::float8 AS stress_slope_5d,
+        global_position_scale::float8 AS global_position_scale,
+        trading_halt_recommended,
+        halt_reasons,
+        kpi_metrics,
+        bucket_risk_gates,
+        symbol_overrides,
+        tail_risks,
+        stylized_facts,
+        contagion_summary,
+        credit_liquidity,
+        credit_watchlist,
+        portfolio_sandbox,
+        governance_meta,
+        seat_digests,
+        trigger_source
+      FROM global_risk_model_snapshots
+      {where_clause}
+      ORDER BY observed_at DESC, id DESC
+      LIMIT 1
+    ) t;
+    """
+    try:
+        res = run_psql_json(settings, sql)
+        return res if isinstance(res, dict) and res.get("id") else None
+    except Exception:
+        return None
+
+
+def fetch_risk_vertex_history(settings: Settings, symbol: str, days: int = 180) -> dict[str, Any]:
+    """查询单个全球风险顶点在 global_risk_vertex_history 中的日频尾部风险演化序列。"""
+    import re
+
+    sym = (symbol or "").strip().upper()
+    if not re.match(r"^[A-Z0-9.\-]{1,12}$", sym):
+        raise ValueError(f"非法风险顶点代码: {symbol}")
+    lim_days = max(1, min(int(days), 2500))
+    sql = f"""
+    WITH rows_q AS (
+      SELECT
+        ref_date::text AS ref_date,
+        symbol,
+        asset_name,
+        category,
+        asset_bucket,
+        liquidity_horizon_days,
+        cond_volatility_1d::float8 AS cond_volatility_1d,
+        ewma_es_975::float8 AS ewma_es_975,
+        garch_evt_es_975::float8 AS garch_evt_es_975,
+        tail_gap_bps::float8 AS tail_gap_bps,
+        frtb_lh_es_975::float8 AS frtb_lh_es_975,
+        gpd_xi::float8 AS gpd_xi,
+        skewness::float8 AS skewness,
+        excess_kurtosis::float8 AS excess_kurtosis,
+        hill_tail_index::float8 AS hill_tail_index,
+        leverage_corr::float8 AS leverage_corr,
+        model_status,
+        snapshot_hash
+      FROM global_risk_vertex_history
+      WHERE symbol = '{sym}'
+        AND ref_date >= CURRENT_DATE - INTERVAL '{lim_days} days'
+      ORDER BY ref_date ASC
+    )
+    SELECT json_build_object(
+      'symbol', '{sym}',
+      'count', (SELECT count(*)::int FROM rows_q),
+      'rows', COALESCE((SELECT json_agg(row_to_json(rows_q) ORDER BY rows_q.ref_date ASC) FROM rows_q), '[]'::json)
+    )::text;
+    """
+    try:
+        return run_psql_json(settings, sql)
+    except Exception as exc:
+        return {"symbol": sym, "count": 0, "rows": [], "error": redact_line(str(exc))}

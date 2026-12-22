@@ -56,6 +56,7 @@ class Settings:
         self.hk_bridge_url: str = os.environ.get("HK_BRIDGE_URL", "http://100.84.210.46:8700").rstrip("/")
         self.frm_bridge_url: str = os.environ.get("FRM_BRIDGE_URL", "http://host.docker.internal:8703").rstrip("/")
         self.frm_service_token: str = os.environ.get("FRM_QUANT_SERVICE_TOKEN", "").strip()
+        self.frm_api_token: str = os.environ.get("FRM_API_TOKEN", "").strip()
         self.mac_host: str = os.environ.get("MAC_HERMES_HOST", "100.91.179.27").strip()
         self.mac_llm_admin_url: str = os.environ.get("MAC_LLM_ADMIN_URL", f"http://{self.mac_host}:8650").rstrip("/")
         self.mac_llm_admin_token: str = os.environ.get("MAC_LLM_ADMIN_TOKEN", "").strip()
