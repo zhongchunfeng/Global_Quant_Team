@@ -5,7 +5,7 @@
 1. 从 NUC :8702 拉取 VTMarkets 全量可交易目录（带 15m 缓存）与可降级宏观上下文。
 2. 对静态硬筛后候选拉取服务端强制 70% 截断的 IS D1 快照，在本地运行 100% 确定性 5 维打分与相关性矩阵。
 3. 依次调用 Mac 本地 Hermes 网关 researcher (:8651) 与 constructor (:8652)（Google OAuth / gemini-4-neon）产出结构化提案。
-4. 防 LLM 幻觉校验：仅允许推荐确定性 shortlist 内的真实合约，经 POST :8702/universe/propose 零信任提交至 NUC WF-10。
+4. 防 LLM 幻觉校验：仅允许推荐确定性 shortlist 内的真实合约，经 POST :8702/universe/propose 零信任提交至 NUC WF-11。
 """
 
 from __future__ import annotations
@@ -331,7 +331,7 @@ def run_propose_mode(args: argparse.Namespace, token: str) -> int:
         model_provider, model_id = c_out["model_provider"], c_out["model_id"]
         rationale_text = str(parsed_c.get("portfolio_rationale") or c_out["output_text"][:2000])
 
-    # 附带每个提案品种的 HK 真实合约规格供 NUC WF-10 复核
+    # 附带每个提案品种的 HK 真实合约规格供 NUC WF-11 复核
     enriched_symbols = []
     for item in proposed_items:
         row = shortlist_by_sym.get(item["symbol"], {})

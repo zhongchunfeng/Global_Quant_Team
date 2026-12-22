@@ -1,0 +1,257 @@
+{
+  "name": "WF-04_pm每日运营日结_AAIA黑匣子版",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "30 5 * * 2-6"
+            }
+          ]
+        }
+      },
+      "id": "d855117f-b854-4cb9-bf71-e97535e2d35c",
+      "name": "周二至周六0530触发",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        1360,
+        352
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH snap AS (\n  SELECT\n    count(*) AS heartbeat_count,\n    count(*) FILTER (WHERE bridge_state = 'Normal') AS normal_count,\n    count(*) FILTER (WHERE bridge_state = 'Degraded') AS degraded_count,\n    count(*) FILTER (WHERE bridge_state = 'Frozen') AS frozen_count,\n    (ARRAY_AGG(equity ORDER BY ts DESC))[1] AS latest_equity,\n    (ARRAY_AGG(equity ORDER BY ts ASC))[1] AS start_equity,\n    max(ts) AS latest_ts\n  FROM account_snapshot\n  WHERE ts >= now() - interval '24 hours'\n),\nbars AS (\n  SELECT coalesce(json_agg(row_to_json(t)), '[]'::json) AS bars_summary FROM (\n    SELECT symbol, timeframe, count(*) AS total_bars, max(bar_time) AS latest_bar\n    FROM market_bars\n    GROUP BY symbol, timeframe\n    ORDER BY symbol, timeframe\n  ) t\n),\nevents AS (\n  SELECT coalesce(json_agg(row_to_json(e)), '[]'::json) AS blackout_list FROM (\n    SELECT symbol, event_name, impact, start_ts, end_ts\n    FROM blackout_events\n    WHERE end_ts >= now() - interval '24 hours'\n    ORDER BY start_ts ASC\n  ) e\n)\nSELECT\n  'wf04_' || to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYYMMDDHH24MISSMS') AS trace_id,\n  to_char(clock_timestamp() AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD') AS report_date,\n  (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint AS started_at_ms,\n  row_to_json(snap) AS snapshot_24h,\n  bars.bars_summary,\n  events.blackout_list\nFROM snap, bars, events;",
+        "options": {}
+      },
+      "id": "a8fedfdd-06b4-4ff7-b3bf-2b6ab69973ea",
+      "name": "聚合24h运营指标",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1600,
+        352
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "Fx9kGIsIzX41SXx1",
+          "name": "Postgres (quant_ops)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.docker.internal:8645/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: \"pm\", temperature: 0.2, messages: [ { role: \"user\", content: \"请根据以下过去24小时 quant_ops 数据库聚合快照及 L0 全球系统性风险体制简报，输出一份简洁、事实导向的《每日运营日结简报》（简体中文，不超过380字）：包含 1) 账户净值与变化；2) 心跳可用率；3) K线入库覆盖；4) L0 全球风险体制水温与快照Hash；5) 宏观禁交易事件与异常提醒。严禁编造未提供的数字。数据：\" + JSON.stringify({ report_date: $json.report_date, snapshot_24h: $json.snapshot_24h, bars_summary: $json.bars_summary, blackout_list: $json.blackout_list, l0_risk_brief: $json.l0_risk_brief }) } ] }) }}",
+        "options": {
+          "timeout": 90000
+        }
+      },
+      "id": "06536407-5584-4b3b-9168-d9349388e5cf",
+      "name": "调用pm生成运营日报",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1856,
+        352
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "5OqxkqjMHunLCZB4",
+          "name": "Hermes PM Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const MAX_CHARS = 65536;\nconst agg = $('合并L0风险上下文').first().json || {};\nconst resp = $input.first().json || {};\nconst msg = resp?.choices?.[0]?.message || {};\nconst report = String(msg.content || '');\nconst reasoning = String(msg.reasoning_content || msg.reasoning || '');\n\nconst redact = (s) => String(s || '')\n  .replace(/Bearer\\s+[A-Za-z0-9._\\-]{8,}/gi, 'Bearer [REDACTED]')\n  .replace(/sk-[A-Za-z0-9_\\-]{12,}/g, 'sk-[REDACTED]');\n\nconst clip = (s) => {\n  const c = redact(s);\n  return c.length <= MAX_CHARS ? c : (c.slice(0, MAX_CHARS) + '\\n...[TRUNCATED]');\n};\n\nconst toHex = (s) => Array.from(new TextEncoder().encode(s), b => b.toString(16).padStart(2, '0')).join('');\nconst traceId = agg.trace_id || (`wf04_${Date.now()}`);\nconst reportDate = agg.report_date || new Date().toISOString().slice(0, 10);\nconst latencyMs = agg.started_at_ms ? Math.max(0, Date.now() - Number(agg.started_at_ms)) : null;\nconst l0 = agg.l0_risk_brief || { l0_available: false, snapshot_hash: 'UNAVAILABLE', regime: 'UNKNOWN' };\n\nconst decisionRecord = [{\n  trace_id: traceId,\n  workflow_id: 'WF-04',\n  ref_id: `daily_${reportDate}`,\n  actor: 'pm',\n  defense_line: 'OPS_EXEC',\n  evidence_tier: 'TIER_4_AGENT_REPORT',\n  model_provider: 'deepseek',\n  model_id: String(resp.model || 'deepseek-chat'),\n  temperature: 0.2,\n  latency_ms: latencyMs,\n  token_usage: (resp && typeof resp.usage === 'object' && resp.usage) ? resp.usage : {},\n  input_snapshot: {\n    report_date: reportDate,\n    snapshot_24h: agg.snapshot_24h || null,\n    bars_summary: agg.bars_summary || [],\n    blackout_list: agg.blackout_list || [],\n    l0_global_risk: {\n      available: Boolean(l0.l0_available),\n      snapshot_hash: l0.snapshot_hash,\n      regime: l0.regime,\n      composite_stress_score: l0.composite_stress_score ?? null,\n      key_metrics: l0.key_metrics || {}\n    }\n  },\n  reasoning_text: clip(reasoning),\n  output_text: clip(report),\n  verdict: {\n    report_date: reportDate,\n    generated_ok: report.trim().length > 0,\n    heartbeat_count: agg.snapshot_24h?.heartbeat_count ?? null,\n    frozen_count: agg.snapshot_24h?.frozen_count ?? null,\n    l0_regime: l0.regime,\n    l0_snapshot_hash: l0.snapshot_hash\n  },\n  veto_flag: null,\n  hitl_required: false,\n  hitl_status: 'not_required'\n}];\n\nconst auditPayload = {\n  trace_id: traceId,\n  report_date: reportDate,\n  l0_regime: l0.regime,\n  l0_snapshot_hash: l0.snapshot_hash,\n  report: clip(report)\n};\n\nreturn [{\n  json: {\n    trace_id: traceId,\n    report_text: clip(report) || '生成失败',\n    decision_hex: toHex(JSON.stringify(decisionRecord)),\n    audit_hex: toHex(JSON.stringify(auditPayload))\n  }\n}];"
+      },
+      "id": "cf1cb2dd-106b-4436-9c60-efa24e829b4b",
+      "name": "封装日报黑匣子记录",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2096,
+        352
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH ins_adl AS (\n  INSERT INTO agent_decision_log (\n    trace_id, workflow_id, ref_id, actor, defense_line, evidence_tier,\n    model_provider, model_id, temperature, latency_ms, token_usage,\n    input_snapshot, reasoning_text, output_text,\n    verdict, veto_flag, hitl_required, hitl_status\n  )\n  SELECT\n    x.trace_id, x.workflow_id, x.ref_id, x.actor, x.defense_line, x.evidence_tier,\n    coalesce(x.model_provider, 'unknown'), coalesce(x.model_id, 'unknown'),\n    x.temperature, x.latency_ms, coalesce(x.token_usage, '{}'::jsonb),\n    coalesce(x.input_snapshot, '{}'::jsonb), coalesce(x.reasoning_text, ''), coalesce(x.output_text, ''),\n    coalesce(x.verdict, '{}'::jsonb), x.veto_flag, coalesce(x.hitl_required, false), coalesce(x.hitl_status, 'not_required')\n  FROM jsonb_to_recordset(convert_from(decode($1, 'hex'), 'UTF8')::jsonb) AS x(\n    trace_id TEXT, workflow_id TEXT, ref_id TEXT, actor TEXT, defense_line TEXT, evidence_tier TEXT,\n    model_provider TEXT, model_id TEXT, temperature NUMERIC, latency_ms INT, token_usage JSONB,\n    input_snapshot JSONB, reasoning_text TEXT, output_text TEXT,\n    verdict JSONB, veto_flag BOOLEAN, hitl_required BOOLEAN, hitl_status TEXT\n  )\n  RETURNING id\n),\nins_al AS (\n  INSERT INTO audit_log (actor, action, detail)\n  VALUES ('pm', 'WF-04_DAILY_REPORT', convert_from(decode($2, 'hex'), 'UTF8')::jsonb)\n  RETURNING id\n)\nSELECT (SELECT count(*) FROM ins_adl) AS adl_rows, (SELECT count(*) FROM ins_al) AS audit_rows;",
+        "options": {
+          "queryReplacement": "={{ $json.decision_hex }},={{ $json.audit_hex }}"
+        }
+      },
+      "id": "ca972159-5381-4f06-aa32-ddc9159fb015",
+      "name": "写入audit_log与黑匣子",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        2336,
+        352
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "Fx9kGIsIzX41SXx1",
+          "name": "Postgres (quant_ops)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://open.feishu.cn/open-apis/bot/v2/hook/REPLACE_WITH_YOUR_FEISHU_WEBHOOK",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ msg_type: \"text\", content: { text: \"📊 [WF-04 每日运营日结] (Trace: \" + $('封装日报黑匣子记录').first().json.trace_id + \")\\n\" + $('封装日报黑匣子记录').first().json.report_text } }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "a4c77989-59e9-4ecd-b35d-bf3eef89f2ee",
+      "name": "推送飞书日报",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2576,
+        352
+      ]
+    },
+    {
+      "id": "575721f0-32c7-4729-bdac-76097fe6ea39",
+      "name": "合并L0风险上下文",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1860,
+        352
+      ],
+      "parameters": {
+        "jsCode": "const agg = $('聚合24h运营指标').first().json || {};\nconst inp = $input.first().json || {};\nconst hasFrm = Boolean(inp && inp.summary_markdown && !inp.error);\nconst l0Brief = hasFrm\n  ? {\n      l0_available: true,\n      snapshot_hash: String(inp.snapshot_hash || 'unknown'),\n      regime: String(inp.regime || 'UNKNOWN'),\n      composite_stress_score: inp.composite_stress_score ?? null,\n      data_trust_status: String(inp.data_trust_status || 'UNKNOWN'),\n      key_metrics: inp.key_metrics || {},\n      summary_markdown: String(inp.summary_markdown || '')\n    }\n  : {\n      l0_available: false,\n      snapshot_hash: 'UNAVAILABLE',\n      regime: 'UNKNOWN',\n      composite_stress_score: null,\n      data_trust_status: 'FRM_UNAVAILABLE',\n      key_metrics: {},\n      summary_markdown: 'L0 全球风险服务暂不可用或未绑定凭据，本轮运营日结仅基于 quant_ops 数据库快照。'\n    };\nreturn [{ json: { ...agg, l0_risk_brief: l0Brief } }];"
+      }
+    },
+    {
+      "id": "2184a1e3-48d5-423c-9fb0-9f367b069bff",
+      "name": "拉取L0全球风险简报",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1720,
+        240
+      ],
+      "parameters": {
+        "authentication": "none",
+        "method": "GET",
+        "options": {
+          "timeout": 8000
+        },
+        "url": "http://host.docker.internal:8703/api/v1/quant-team/cro-brief"
+      },
+      "notes": "从 NUC Global FRM (:8703) 拉取实时 L0 全球风险简报与 Snapshot #hash；在 UI 创建 Global FRM Auth (Header Auth: X-FRM-Service-Token) 并绑定后自动启用；未绑定或超时均优雅降级绝不阻断日报",
+      "onError": "continueErrorOutput"
+    }
+  ],
+  "connections": {
+    "周二至周六0530触发": {
+      "main": [
+        [
+          {
+            "node": "聚合24h运营指标",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "调用pm生成运营日报": {
+      "main": [
+        [
+          {
+            "node": "封装日报黑匣子记录",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "封装日报黑匣子记录": {
+      "main": [
+        [
+          {
+            "node": "写入audit_log与黑匣子",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "写入audit_log与黑匣子": {
+      "main": [
+        [
+          {
+            "node": "推送飞书日报",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "合并L0风险上下文": {
+      "main": [
+        [
+          {
+            "node": "调用pm生成运营日报",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "聚合24h运营指标": {
+      "main": [
+        [
+          {
+            "node": "拉取L0全球风险简报",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "拉取L0全球风险简报": {
+      "main": [
+        [
+          {
+            "node": "合并L0风险上下文",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "合并L0风险上下文",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "availableInMCP": true,
+    "timeSavedMode": "fixed",
+    "errorWorkflow": "IU8Px6u1pL9yzIB3",
+    "callerPolicy": "workflowsFromSameOwner"
+  }
+}

@@ -1,0 +1,399 @@
+{
+  "name": "WF-06_投委会四方对抗评审_AAIA黑匣子版",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "wf06/ic-review",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "0633c1ee-732b-43c7-9025-34baea203f22",
+      "name": "接收G4投委会评审Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        2368,
+        272
+      ],
+      "webhookId": "06208f3c-d14a-433d-b752-7befff5b7d75"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT s.strategy_id, s.stage, s.symbols,\n  'wf06_' || s.strategy_id || '_' || to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYYMMDDHH24MISSMS') AS trace_id,\n  (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint AS started_at_ms,\n  (SELECT coalesce(json_agg(json_build_object('stage', ga.stage, 'kind', ga.kind, 'git_commit', ga.git_commit, 'author', ga.author, 'created_at', ga.created_at) ORDER BY ga.created_at ASC), '[]'::json) FROM gate_artifact ga WHERE ga.strategy_id = s.strategy_id) AS gate_artifacts,\n  (SELECT coalesce(json_agg(json_build_object('id', al.id, 'ts', al.ts, 'actor', al.actor, 'action', al.action, 'detail', al.detail) ORDER BY al.id ASC), '[]'::json) FROM audit_log al WHERE al.strategy_id = s.strategy_id) AS audit_chain,\n  (SELECT row_to_json(o) FROM oos_eval_log o WHERE o.strategy_id = s.strategy_id ORDER BY o.id DESC LIMIT 1) AS latest_oos\nFROM strategy s\nWHERE s.strategy_id = $1;",
+        "options": {
+          "queryReplacement": "={{ $json.body.strategy_id }}"
+        }
+      },
+      "id": "5a7034e4-b689-412d-904a-46cb1928cedf",
+      "name": "拉取数据库关口与OOS留痕",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        2592,
+        272
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "Fx9kGIsIzX41SXx1",
+          "name": "Postgres (quant_ops)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.docker.internal:8643/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: \"validator\", temperature: 0.2, messages: [{ role: \"user\", content: \"严禁调用任何工具。请以独立复核官视角审阅以下策略描述与确定性IS/OOS统计（不含源码），强制提出至少3个可疑点或潜在漏洞（重点查shift方向、样本外衰减、成本拖累与离群值）：\\n策略ID: \" + $('接收G4投委会评审Webhook').first().json.body.strategy_id + \"\\n研究描述: \" + ($('接收G4投委会评审Webhook').first().json.body.report_text || '未提供') + \"\\nOOS校验快照: \" + JSON.stringify($json.latest_oos) }] }) }}",
+        "options": {
+          "timeout": 180000
+        }
+      },
+      "id": "eb7b0327-73d2-4204-8678-2a704b5592f8",
+      "name": "1_validator独立盲审挑刺",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2832,
+        272
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "LE3QhfDBrEyLU0eu",
+          "name": "Hermes Validator Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.docker.internal:8644/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: \"risk\", temperature: 0.1, messages: [{ role: \"user\", content: \"严禁调用任何工具。你是首席风控官，请结合 L0 全球系统性风险体制简报、OOS 记录与 validator 挑刺意见评估尾部与宏观共振风险。必须严格在回复最后一行输出如下 JSON：{\\\"veto\\\": true/false, \\\"risk_note\\\": \\\"一句话风控结论\\\"}。若 OOS 夏普<IS 一半、或回撤过大、或 L0 处于 CRISIS 且策略缺乏宏观风险过滤护栏、或逻辑有硬伤，必须设 veto=true。\\nL0全球风险简报: \" + ($('合并L0风险上下文').first().json.l0_risk_brief?.summary_markdown || 'UNAVAILABLE') + \"\\nOOS记录: \" + JSON.stringify($('拉取数据库关口与OOS留痕').first().json.latest_oos) + \"\\nValidator意见: \" + ($json.choices?.[0]?.message?.content || '') }] }) }}",
+        "options": {
+          "timeout": 180000
+        }
+      },
+      "id": "65041f7d-c546-40d5-995f-aef5ae78f375",
+      "name": "2_risk风控一票否决审查",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3072,
+        272
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "RWJhzbYPRa4zO8S8",
+          "name": "Hermes Risk Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.docker.internal:8646/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: \"compliance\", temperature: 0.1, messages: [{ role: \"user\", content: \"严禁调用任何工具。请逐条核验以下策略的逐门 artifact 列表与 audit_log 状态迁移链（确认是否严格按 G0->G1->G2->G3 顺序无跳关且 OOS passed=true）：\\n当前stage: \" + $('拉取数据库关口与OOS留痕').first().json.stage + \"\\n逐门gate_artifacts: \" + JSON.stringify($('拉取数据库关口与OOS留痕').first().json.gate_artifacts) + \"\\n完整audit_chain: \" + JSON.stringify($('拉取数据库关口与OOS留痕').first().json.audit_chain) + \"\\nOOS日志: \" + JSON.stringify($('拉取数据库关口与OOS留痕').first().json.latest_oos) + \"\\n请严格在回复末尾输出：{\\\"compliant\\\": true/false, \\\"note\\\": \\\"合规说明\\\"}\" }] }) }}",
+        "options": {
+          "timeout": 180000
+        }
+      },
+      "id": "b9a02508-8a4d-4e06-848f-118b8c4e822f",
+      "name": "3_compliance审计合规核查",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3312,
+        272
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "TiuAob0yJR4ZotaY",
+          "name": "Hermes Compliance Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.docker.internal:8647/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: \"cio-advisor\", temperature: 0.2, messages: [{ role: \"user\", content: \"严禁调用任何工具。请以CIO投委会顾问身份结合 L0 全球风险体制与各方意见，执行事前验尸（Pre-mortem：假设未来6个月该策略失败的最可能原因），并给出中文《G4投委会表决摘要》（不超过380字，须注明当前 L0 体制与 Snapshot Hash）：\\nL0全球风险简报: \" + ($('合并L0风险上下文').first().json.l0_risk_brief?.summary_markdown || 'UNAVAILABLE') + \"\\nValidator: \" + ($('1_validator独立盲审挑刺').first().json.choices?.[0]?.message?.content || '') + \"\\nRisk: \" + ($('2_risk风控一票否决审查').first().json.choices?.[0]?.message?.content || '') + \"\\nCompliance: \" + ($json.choices?.[0]?.message?.content || '') }] }) }}",
+        "options": {
+          "timeout": 180000
+        }
+      },
+      "id": "2068cd3f-a38f-4c4a-8117-243d6ced7838",
+      "name": "4_cio-advisor事前验尸汇总",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3552,
+        272
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "1DGD5haLHjdBZDOy",
+          "name": "Hermes CIO Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const MAX_CHARS = 65536;\nconst req = $('接收G4投委会评审Webhook').first().json.body || {};\nconst dbCtx = $('合并L0风险上下文').first().json || {};\nconst l0 = dbCtx.l0_risk_brief || { l0_available: false, snapshot_hash: 'UNAVAILABLE', regime: 'UNKNOWN', composite_stress_score: null, key_metrics: {} };\nconst valResp = $('1_validator独立盲审挑刺').first().json || {};\nconst riskResp = $('2_risk风控一票否决审查').first().json || {};\nconst compResp = $('3_compliance审计合规核查').first().json || {};\nconst cioResp = $input.first().json || {};\n\nconst redact = (s) => String(s || '')\n  .replace(/Bearer\\s+[A-Za-z0-9._\\-]{8,}/gi, 'Bearer [REDACTED]')\n  .replace(/sk-[A-Za-z0-9_\\-]{12,}/g, 'sk-[REDACTED]')\n  .replace(/(API_SERVER_KEY|OPENAI_API_KEY|DEEPSEEK_API_KEY|GEMINI_API_KEY)\\s*[:=]\\s*\\S+/gi, '$1=[REDACTED]');\n\nconst clipText = (s) => {\n  const clean = redact(s);\n  if (clean.length <= MAX_CHARS) return { text: clean, truncated: false, orig_chars: clean.length };\n  return { text: clean.slice(0, MAX_CHARS) + '\\n...[TRUNCATED]', truncated: true, orig_chars: clean.length };\n};\n\nconst extractMsg = (resp) => {\n  const msg = resp?.choices?.[0]?.message || {};\n  return {\n    content: clipText(msg.content || ''),\n    reasoning: clipText(msg.reasoning_content || msg.reasoning || ''),\n    model: String(resp?.model || ''),\n    usage: (resp && typeof resp.usage === 'object' && resp.usage) ? resp.usage : {}\n  };\n};\n\nconst toHex = (s) => Array.from(new TextEncoder().encode(s), b => b.toString(16).padStart(2, '0')).join('');\n\nconst val = extractMsg(valResp);\nconst risk = extractMsg(riskResp);\nconst comp = extractMsg(compResp);\nconst cio = extractMsg(cioResp);\n\nconst vetoMatch = risk.content.text.match(/\\{[\\s\\S]*?\"veto\"\\s*:\\s*(true|false)[\\s\\S]*?\\}/i);\nconst compMatch = comp.content.text.match(/\\{[\\s\\S]*?\"compliant\"\\s*:\\s*(true|false)[\\s\\S]*?\\}/i);\n\nconst riskVeto = vetoMatch ? vetoMatch[1].toLowerCase() === 'true' : true;\nconst compliant = compMatch ? compMatch[1].toLowerCase() === 'true' : false;\nconst approvedForHumanCio = (!riskVeto && compliant);\n\nconst traceId = dbCtx.trace_id || (`wf06_${req.strategy_id}_${Date.now()}`);\nconst totalLatencyMs = dbCtx.started_at_ms ? Math.max(0, Date.now() - Number(dbCtx.started_at_ms)) : null;\nconst hitlStatus = approvedForHumanCio ? 'pending_human' : 'not_required';\nconst l0Meta = {\n  available: Boolean(l0.l0_available),\n  snapshot_hash: l0.snapshot_hash || 'UNAVAILABLE',\n  regime: l0.regime || 'UNKNOWN',\n  composite_stress_score: l0.composite_stress_score ?? null,\n  key_metrics: l0.key_metrics || {}\n};\n\nconst header = approvedForHumanCio\n  ? `🗳️ [WF-06 G4投委会通过 · 待人类CIO终审签字] 策略: ${req.strategy_id} (L0: ${l0Meta.regime} #${l0Meta.snapshot_hash})\\nTrace: ${traceId}`\n  : `⛔ [WF-06 G4投委会否决拦截] 策略: ${req.strategy_id} (risk_veto=${riskVeto}, compliant=${compliant}, L0: ${l0Meta.regime} #${l0Meta.snapshot_hash})\\nTrace: ${traceId}`;\n\nconst minutes = {\n  trace_id: traceId,\n  l0_global_risk: l0Meta,\n  validator: val.content.text,\n  risk: risk.content.text,\n  compliance: comp.content.text,\n  cio_advisor: cio.content.text\n};\n\nconst decisionRecords = [\n  {\n    trace_id: traceId,\n    workflow_id: 'WF-06',\n    ref_id: String(req.strategy_id),\n    actor: 'validator',\n    defense_line: 'L2_CHALLENGE',\n    evidence_tier: 'TIER_4_AGENT_REPORT',\n    model_provider: 'deepseek',\n    model_id: val.model || 'deepseek-reasoner',\n    temperature: 0.2,\n    latency_ms: null,\n    token_usage: val.usage,\n    input_snapshot: {\n      strategy_id: req.strategy_id,\n      report_text: clipText(req.report_text || '未提供').text,\n      latest_oos: dbCtx.latest_oos || null,\n      blind_review_no_source_code: true\n    },\n    reasoning_text: val.reasoning.text,\n    output_text: val.content.text,\n    verdict: { role: 'validator', output_truncated: val.content.truncated, reasoning_chars: val.reasoning.orig_chars },\n    veto_flag: null,\n    hitl_required: true,\n    hitl_status: hitlStatus\n  },\n  {\n    trace_id: traceId,\n    workflow_id: 'WF-06',\n    ref_id: String(req.strategy_id),\n    actor: 'risk',\n    defense_line: 'L2_CHALLENGE',\n    evidence_tier: 'TIER_4_AGENT_REPORT',\n    model_provider: 'deepseek',\n    model_id: risk.model || 'deepseek-reasoner',\n    temperature: 0.1,\n    latency_ms: null,\n    token_usage: risk.usage,\n    input_snapshot: {\n      strategy_id: req.strategy_id,\n      latest_oos: dbCtx.latest_oos || null,\n      l0_global_risk: l0Meta,\n      validator_output: val.content.text\n    },\n    reasoning_text: risk.reasoning.text,\n    output_text: risk.content.text,\n    verdict: { veto: riskVeto, parsed_json_found: Boolean(vetoMatch), reasoning_chars: risk.reasoning.orig_chars, l0_regime: l0Meta.regime, l0_snapshot_hash: l0Meta.snapshot_hash },\n    veto_flag: riskVeto,\n    hitl_required: true,\n    hitl_status: hitlStatus\n  },\n  {\n    trace_id: traceId,\n    workflow_id: 'WF-06',\n    ref_id: String(req.strategy_id),\n    actor: 'compliance',\n    defense_line: 'L3_AUDIT',\n    evidence_tier: 'TIER_4_AGENT_REPORT',\n    model_provider: 'deepseek',\n    model_id: comp.model || 'deepseek-chat',\n    temperature: 0.1,\n    latency_ms: null,\n    token_usage: comp.usage,\n    input_snapshot: {\n      strategy_id: req.strategy_id,\n      stage: dbCtx.stage || null,\n      gate_artifacts: dbCtx.gate_artifacts || [],\n      audit_chain: dbCtx.audit_chain || [],\n      latest_oos: dbCtx.latest_oos || null\n    },\n    reasoning_text: comp.reasoning.text,\n    output_text: comp.content.text,\n    verdict: { compliant, parsed_json_found: Boolean(compMatch) },\n    veto_flag: !compliant,\n    hitl_required: true,\n    hitl_status: hitlStatus\n  },\n  {\n    trace_id: traceId,\n    workflow_id: 'WF-06',\n    ref_id: String(req.strategy_id),\n    actor: 'cio-advisor',\n    defense_line: 'HITL_ADVISORY',\n    evidence_tier: 'TIER_4_AGENT_REPORT',\n    model_provider: 'google-gemini',\n    model_id: cio.model || 'gemini-4-carbon',\n    temperature: 0.2,\n    latency_ms: totalLatencyMs,\n    token_usage: cio.usage,\n    input_snapshot: {\n      strategy_id: req.strategy_id,\n      l0_global_risk: l0Meta,\n      validator_output: val.content.text,\n      risk_output: risk.content.text,\n      compliance_output: comp.content.text\n    },\n    reasoning_text: cio.reasoning.text,\n    output_text: cio.content.text,\n    verdict: {\n      approved_for_human_cio: approvedForHumanCio,\n      risk_veto: riskVeto,\n      compliant,\n      total_ic_latency_ms: totalLatencyMs,\n      l0_regime: l0Meta.regime,\n      l0_snapshot_hash: l0Meta.snapshot_hash\n    },\n    veto_flag: !approvedForHumanCio,\n    hitl_required: true,\n    hitl_status: hitlStatus\n  }\n];\n\nreturn [{\n  json: {\n    trace_id: traceId,\n    strategy_id: req.strategy_id,\n    git_commit: req.git_commit || 'init',\n    approved_for_human_cio: approvedForHumanCio,\n    risk_veto: riskVeto,\n    compliant,\n    feishu_text: `${header}\\n\\n${cio.content.text}`,\n    minutes,\n    minutes_hex: toHex(JSON.stringify(minutes)),\n    decisions_hex: toHex(JSON.stringify(decisionRecords))\n  }\n}];"
+      },
+      "id": "19fdeb2f-240f-4184-8263-b3b0ecf72a6a",
+      "name": "解析否决票并生成纪要",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3792,
+        272
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH ins_adl AS (\n  INSERT INTO agent_decision_log (\n    trace_id, workflow_id, ref_id, actor, defense_line, evidence_tier,\n    model_provider, model_id, temperature, latency_ms, token_usage,\n    input_snapshot, reasoning_text, output_text,\n    verdict, veto_flag, hitl_required, hitl_status\n  )\n  SELECT\n    x.trace_id, x.workflow_id, x.ref_id, x.actor, x.defense_line, x.evidence_tier,\n    coalesce(x.model_provider, 'unknown'), coalesce(x.model_id, 'unknown'),\n    x.temperature, x.latency_ms, coalesce(x.token_usage, '{}'::jsonb),\n    coalesce(x.input_snapshot, '{}'::jsonb), coalesce(x.reasoning_text, ''), coalesce(x.output_text, ''),\n    coalesce(x.verdict, '{}'::jsonb), x.veto_flag, coalesce(x.hitl_required, false), coalesce(x.hitl_status, 'not_required')\n  FROM jsonb_to_recordset(convert_from(decode($7, 'hex'), 'UTF8')::jsonb) AS x(\n    trace_id TEXT, workflow_id TEXT, ref_id TEXT, actor TEXT, defense_line TEXT, evidence_tier TEXT,\n    model_provider TEXT, model_id TEXT, temperature NUMERIC, latency_ms INT, token_usage JSONB,\n    input_snapshot JSONB, reasoning_text TEXT, output_text TEXT,\n    verdict JSONB, veto_flag BOOLEAN, hitl_required BOOLEAN, hitl_status TEXT\n  )\n  RETURNING id\n),\nins_ga AS (\n  INSERT INTO gate_artifact (strategy_id, stage, kind, git_commit, author, payload)\n  VALUES ($1, 'G4', 'ic_minutes', $2, 'ic_committee', convert_from(decode($3, 'hex'), 'UTF8')::jsonb)\n  ON CONFLICT (strategy_id, stage, kind) DO UPDATE SET payload = EXCLUDED.payload, created_at = now()\n  RETURNING strategy_id\n),\nins_al AS (\n  INSERT INTO audit_log (actor, action, strategy_id, detail)\n  VALUES ('ic_committee', $4, $1, jsonb_build_object('trace_id', $8, 'risk_veto', $5::boolean, 'compliant', $6::boolean))\n  RETURNING id\n)\nSELECT\n  (SELECT count(*) FROM ins_adl) AS adl_inserted,\n  (SELECT id FROM ins_al) AS audit_id,\n  $8::text AS trace_id;",
+        "options": {
+          "queryReplacement": "={{ $json.strategy_id }},={{ $json.git_commit }},={{ $json.minutes_hex }},={{ $json.approved_for_human_cio ? 'IC_APPROVED_PENDING_CIO' : 'IC_VETOED' }},={{ $json.risk_veto }},={{ $json.compliant }},={{ $json.decisions_hex }},={{ $json.trace_id }}"
+        }
+      },
+      "id": "5eeebdf1-6353-46d6-8c97-a6a0b64d70de",
+      "name": "落库投委会纪要与审计",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        4032,
+        272
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "Fx9kGIsIzX41SXx1",
+          "name": "Postgres (quant_ops)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://open.feishu.cn/open-apis/bot/v2/hook/REPLACE_WITH_YOUR_FEISHU_WEBHOOK",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ msg_type: \"text\", content: { text: $('解析否决票并生成纪要').first().json.feishu_text } }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "cb751c60-3a34-4a34-87ec-6746ee58ebab",
+      "name": "推送飞书投委会决议",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        4272,
+        272
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ trace_id: $('解析否决票并生成纪要').first().json.trace_id, strategy_id: $('解析否决票并生成纪要').first().json.strategy_id, git_commit: $('解析否决票并生成纪要').first().json.git_commit, approved_for_human_cio: $('解析否决票并生成纪要').first().json.approved_for_human_cio, risk_veto: $('解析否决票并生成纪要').first().json.risk_veto, compliant: $('解析否决票并生成纪要').first().json.compliant, feishu_text: $('解析否决票并生成纪要').first().json.feishu_text, minutes: $('解析否决票并生成纪要').first().json.minutes }) }}",
+        "options": {}
+      },
+      "id": "7c7fb14a-415c-41b1-a9c6-1e01dde9e8f2",
+      "name": "返回投委会表决JSON",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        4496,
+        272
+      ]
+    },
+    {
+      "id": "49b1c632-3943-415f-9dae-021a6ba5f8c7",
+      "name": "合并L0风险上下文",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        580,
+        320
+      ],
+      "parameters": {
+        "jsCode": "const dbCtx = $('拉取数据库关口与OOS留痕').first().json || {};\nconst inp = $input.first().json || {};\nconst hasFrm = Boolean(inp && inp.summary_markdown && !inp.error);\nconst l0Brief = hasFrm\n  ? {\n      l0_available: true,\n      snapshot_hash: String(inp.snapshot_hash || 'unknown'),\n      regime: String(inp.regime || 'UNKNOWN'),\n      composite_stress_score: inp.composite_stress_score ?? null,\n      data_trust_status: String(inp.data_trust_status || 'UNKNOWN'),\n      key_metrics: inp.key_metrics || {},\n      summary_markdown: String(inp.summary_markdown || '')\n    }\n  : {\n      l0_available: false,\n      snapshot_hash: 'UNAVAILABLE',\n      regime: 'UNKNOWN',\n      composite_stress_score: null,\n      data_trust_status: 'FRM_UNAVAILABLE',\n      key_metrics: {},\n      summary_markdown: 'L0 全球风险服务暂不可用或未绑定凭据，本轮按常规 OOS 与合规基线评审。'\n    };\nreturn [{ json: { ...dbCtx, l0_risk_brief: l0Brief } }];"
+      }
+    },
+    {
+      "id": "065e3277-11b9-473a-9e2c-3853b59b9ed5",
+      "name": "拉取L0全球风险简报",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        220
+      ],
+      "parameters": {
+        "authentication": "none",
+        "method": "GET",
+        "options": {
+          "timeout": 8000
+        },
+        "url": "http://host.docker.internal:8703/api/v1/quant-team/cro-brief"
+      },
+      "notes": "P3.6 L0 全球风险前置注入；在 UI 创建 Global FRM Auth (Header Auth: X-FRM-Service-Token) 并绑定后自动启用；未绑定或超时均优雅降级绝不阻塞 G4 投委会评审",
+      "onError": "continueErrorOutput"
+    }
+  ],
+  "connections": {
+    "接收G4投委会评审Webhook": {
+      "main": [
+        [
+          {
+            "node": "拉取数据库关口与OOS留痕",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "1_validator独立盲审挑刺": {
+      "main": [
+        [
+          {
+            "node": "2_risk风控一票否决审查",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "2_risk风控一票否决审查": {
+      "main": [
+        [
+          {
+            "node": "3_compliance审计合规核查",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "3_compliance审计合规核查": {
+      "main": [
+        [
+          {
+            "node": "4_cio-advisor事前验尸汇总",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "4_cio-advisor事前验尸汇总": {
+      "main": [
+        [
+          {
+            "node": "解析否决票并生成纪要",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "解析否决票并生成纪要": {
+      "main": [
+        [
+          {
+            "node": "落库投委会纪要与审计",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "落库投委会纪要与审计": {
+      "main": [
+        [
+          {
+            "node": "推送飞书投委会决议",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "推送飞书投委会决议": {
+      "main": [
+        [
+          {
+            "node": "返回投委会表决JSON",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "合并L0风险上下文": {
+      "main": [
+        [
+          {
+            "node": "1_validator独立盲审挑刺",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "拉取数据库关口与OOS留痕": {
+      "main": [
+        [
+          {
+            "node": "拉取L0全球风险简报",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "拉取L0全球风险简报": {
+      "main": [
+        [
+          {
+            "node": "合并L0风险上下文",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "合并L0风险上下文",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "availableInMCP": true,
+    "timeSavedMode": "fixed",
+    "errorWorkflow": "IU8Px6u1pL9yzIB3",
+    "callerPolicy": "workflowsFromSameOwner"
+  }
+}

@@ -25,6 +25,9 @@ def execute_in_sandbox(
     n_trials: int = 1,
     min_trades: int = 15,
     timeout_sec: int = 60,
+    risk_history: list[dict[str, Any]] | None = None,
+    l0_risk_gate_mode: str = "off",
+    allow_local_fallback: bool = False,
 ) -> dict[str, Any]:
     """执行 AST 静态检查并在断网只读 Docker 容器中完成确定性回测。"""
     ok, violations = audit_strategy_source(strategy_source)
@@ -48,33 +51,44 @@ def execute_in_sandbox(
             fh.write(strategy_source)
         os.chmod(strategy_path, 0o644)
 
+        use_local = allow_local_fallback and (shutil.which("docker") is None)
         job_input = {
-            "strategy_file": "/work/candidate_strategy.py",
+            "strategy_file": strategy_path if use_local else "/work/candidate_strategy.py",
             "params": params or {},
             "spec": spec,
             "bars": bars,
             "initial_equity": initial_equity,
             "n_trials": n_trials,
             "min_trades": min_trades,
+            "risk_history": risk_history or [],
+            "l0_risk_gate_mode": l0_risk_gate_mode,
         }
         input_path = os.path.join(tmpdir, "job_input.json")
         with open(input_path, "w", encoding="utf-8") as fh:
             json.dump(job_input, fh)
         os.chmod(input_path, 0o644)
 
-        cmd = [
-            "docker", "run", "--rm",
-            "--network=none",
-            "--read-only",
-            "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
-            "--memory=1g",
-            "--cpus=1",
-            "--pids-limit=64",
-            "-e", "PYTHONDONTWRITEBYTECODE=1",
-            "-v", f"{tmpdir}:/work:ro",
-            SANDBOX_IMAGE,
-            "python3", "/work/engine_core.py", "/work/job_input.json",
-        ]
+        if use_local:
+            cmd = [
+                shutil.which("python3") or "python3",
+                "-B",
+                os.path.join(tmpdir, "engine_core.py"),
+                input_path,
+            ]
+        else:
+            cmd = [
+                "docker", "run", "--rm",
+                "--network=none",
+                "--read-only",
+                "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
+                "--memory=1g",
+                "--cpus=1",
+                "--pids-limit=64",
+                "-e", "PYTHONDONTWRITEBYTECODE=1",
+                "-v", f"{tmpdir}:/work:ro",
+                SANDBOX_IMAGE,
+                "python3", "/work/engine_core.py", "/work/job_input.json",
+            ]
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec)
         if res.returncode != 0:
             raise RuntimeError(f"沙箱执行失败 (exit {res.returncode}): {res.stderr.strip()}")

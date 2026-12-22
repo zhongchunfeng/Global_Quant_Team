@@ -22,8 +22,10 @@ services:
       BACKTEST_BASE_URL: ${BACKTEST_BASE_URL:-http://host.docker.internal:8702}
       RELAY_BASE_URL: ${RELAY_BASE_URL:-http://host.docker.internal:8701}
       HK_BRIDGE_URL: ${HK_BRIDGE_URL:-http://100.84.210.46:8700}
+      FRM_BRIDGE_URL: ${FRM_BRIDGE_URL:-http://host.docker.internal:8703}
       NUC_HERMES_HOST: ${NUC_HERMES_HOST:-host.docker.internal}
       MAC_HERMES_HOST: ${MAC_HERMES_HOST:-100.91.179.27}
+      MAC_LLM_ADMIN_URL: ${MAC_LLM_ADMIN_URL:-http://100.91.179.27:8650}
     ports:
       # 零信任边界：仅绑定 Tailscale 内网 IP 与本机回环，严禁暴露 0.0.0.0
       - "${CONSOLE_BIND_IP:-100.75.93.73}:${CONSOLE_PORT:-8710}:8710"
@@ -36,6 +38,7 @@ services:
       - "${HOST_P1_DIR:-/home/spooner/docker/p1_hk_bridge}:/scripts/p1_hk_bridge:ro"
       - "${HOST_P3_DIR:-/home/spooner/docker/p3_research_pipeline}:/scripts/p3_research_pipeline:ro"
       - "${HOST_P35_DIR:-/home/spooner/docker/p3_5_aaia_blackbox}:/scripts/p3_5_aaia_blackbox:ro"
+      - "${HOST_P36_DIR:-/home/spooner/docker/p3_6_global_risk_layer}:/scripts/p3_6_global_risk_layer:ro"
       # 持久化产出目录（供 Obsidian 同步归档）
       - "${HOST_P35_DIR:-/home/spooner/docker/p3_5_aaia_blackbox}/audit_reports:/data/audit_reports"
       - "${HOST_P35_DIR:-/home/spooner/docker/p3_5_aaia_blackbox}/decision_dossiers:/data/decision_dossiers"

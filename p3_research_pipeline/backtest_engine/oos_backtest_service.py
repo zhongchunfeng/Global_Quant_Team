@@ -41,7 +41,18 @@ LOG_DIR = os.environ.get("BACKTEST_LOG_DIR", "/var/log/quant-backtest")
 RELAY_BASE_URL = os.environ.get("RELAY_BASE_URL", "http://172.17.0.1:8701").rstrip("/")
 RELAY_AUTH_TOKEN = os.environ.get("RELAY_AUTH_TOKEN", "").strip()
 N8N_BASE_URL = os.environ.get("N8N_BASE_URL", "http://127.0.0.1:5678").rstrip("/")
-WF10_WEBHOOK_TOKEN = os.environ.get("WF10_WEBHOOK_TOKEN", "").strip()
+_RAW_WF11_URL = os.environ.get("N8N_WF11_UNIVERSE_URL", "").strip()
+_RAW_WF10_URL = os.environ.get("N8N_WF10_UNIVERSE_URL", "").strip()
+_WF11_USED_LEGACY_URL = bool(not _RAW_WF11_URL and _RAW_WF10_URL)
+N8N_WF11_UNIVERSE_URL = (
+    _RAW_WF11_URL
+    or _RAW_WF10_URL
+    or f"{N8N_BASE_URL}/webhook/wf11/universe-propose"
+)
+_RAW_WF11_TOKEN = os.environ.get("WF11_WEBHOOK_TOKEN", "").strip()
+_RAW_WF10_TOKEN = os.environ.get("WF10_WEBHOOK_TOKEN", "").strip()
+_WF11_USED_LEGACY_TOKEN = bool(not _RAW_WF11_TOKEN and _RAW_WF10_TOKEN)
+WF11_WEBHOOK_TOKEN = _RAW_WF11_TOKEN or _RAW_WF10_TOKEN
 OPENBB_MACRO_BASE_URL = os.environ.get("OPENBB_MACRO_BASE_URL", "http://127.0.0.1:8090").rstrip("/")
 OPENBB_MACRO_ENDPOINTS_JSON = os.environ.get("OPENBB_MACRO_ENDPOINTS_JSON", "").strip()
 OPENBB_API_KEY = os.environ.get("OPENBB_API_KEY", "").strip()
@@ -97,7 +108,7 @@ def fetch_symbol_spec(symbol: str) -> dict[str, Any]:
         raise ValueError("非法 symbol 参数")
     sql = """
     SELECT row_to_json(t)::text FROM (
-      SELECT symbol, digits, point::float8,
+      SELECT symbol, asset_class, digits, point::float8,
              trade_contract_size::float8, trade_tick_value::float8, trade_tick_size::float8,
              volume_min::float8, volume_max::float8, volume_step::float8,
              trade_stops_level, default_slippage_points, max_lots_cap::float8
@@ -109,6 +120,48 @@ def fetch_symbol_spec(symbol: str) -> dict[str, Any]:
     if not out:
         raise ValueError(f"品种未在 symbol_registry 注册: {symbol}")
     return json.loads(out)
+
+
+def fetch_global_risk_history(max_release_ts: int | None = None, model_version: str = "causal_v1") -> list[dict[str, Any]]:
+    """读取严格 PIT 因果全球风险体制历史；若表尚未初始化则优雅返回空列表。"""
+    where_clause = "WHERE model_version = :'mv'"
+    pvars: dict[str, str] = {"mv": model_version}
+    if max_release_ts is not None:
+        where_clause += " AND release_time <= to_timestamp(:'max_ts'::bigint)"
+        pvars["max_ts"] = str(int(max_release_ts))
+    sql = f"""
+    SELECT coalesce(json_agg(row_to_json(r) ORDER BY r.release_time ASC), '[]'::json)::text
+    FROM (
+      SELECT ref_date::text AS ref_date,
+             EXTRACT(EPOCH FROM release_time)::bigint AS release_time,
+             regime,
+             composite_stress_score::float8 AS composite_stress_score,
+             stress_slope_5d::float8 AS stress_slope_5d,
+             global_position_scale::float8 AS global_position_scale,
+             spy_ewma_es_975_pct::float8 AS spy_ewma_es_975_pct,
+             vix::float8 AS vix,
+             vix_term_ratio::float8 AS vix_term_ratio,
+             skew::float8 AS skew,
+             move::float8 AS move,
+             hy_oas_pct::float8 AS hy_oas_pct,
+             fed_net_liq_bn::float8 AS fed_net_liq_bn,
+             fed_net_liq_4w_chg_pct::float8 AS fed_net_liq_4w_chg_pct,
+             absorption_ratio_pct::float8 AS absorption_ratio_pct,
+             absorption_ratio_zscore::float8 AS absorption_ratio_zscore,
+             carry_unwind_score::float8 AS carry_unwind_score,
+             simm_squeeze_score::float8 AS simm_squeeze_score,
+             bucket_scales
+      FROM global_risk_regime_history
+      {where_clause}
+      ORDER BY release_time ASC
+    ) r;
+    """
+    try:
+        out = _psql_query(sql, pvars)
+        return json.loads(out or "[]")
+    except Exception as exc:
+        logger.warning("读取 global_risk_regime_history 失败（降级空列表）: %s", exc)
+        return []
 
 
 def fetch_market_bars(symbol: str, timeframe: str) -> list[dict[str, Any]]:
@@ -377,7 +430,7 @@ def fetch_macro_context() -> dict[str, Any]:
 
 
 def forward_universe_proposal(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-    """校验 Mac 选标提案并由 NUC 本机代理转发至 WF-10 Webhook（零公网暴露）。"""
+    """校验 Mac 选标提案并由 NUC 本机代理转发至 WF-11 Webhook（零公网暴露，兼容旧环境变量）。"""
     proposal_id = str(payload.get("proposal_id", "")).strip()
     action_type = str(payload.get("action_type", "")).strip()
     proposed_symbols = payload.get("proposed_symbols")
@@ -393,11 +446,17 @@ def forward_universe_proposal(payload: dict[str, Any]) -> tuple[int, dict[str, A
         raise ValueError("提案体积超限 (>512KB)")
 
     headers = {"Content-Type": "application/json"}
-    if WF10_WEBHOOK_TOKEN:
-        headers["X-WF10-Token"] = WF10_WEBHOOK_TOKEN
+    if _WF11_USED_LEGACY_URL or _WF11_USED_LEGACY_TOKEN:
+        logger.warning(
+            "wf11_legacy_env_fallback: 检测到回退使用旧环境变量 N8N_WF10_UNIVERSE_URL/WF10_WEBHOOK_TOKEN，请尽快迁移至 N8N_WF11_UNIVERSE_URL 与 WF11_WEBHOOK_TOKEN"
+        )
+    if WF11_WEBHOOK_TOKEN:
+        headers["X-WF11-Token"] = WF11_WEBHOOK_TOKEN
+        if _WF11_USED_LEGACY_TOKEN or "/wf10/" in N8N_WF11_UNIVERSE_URL:
+            headers["X-WF10-Token"] = WF11_WEBHOOK_TOKEN
 
     req = urllib.request.Request(
-        f"{N8N_BASE_URL}/webhook/wf10/universe-propose",
+        N8N_WF11_UNIVERSE_URL,
         data=raw,
         method="POST",
         headers=headers,
@@ -460,17 +519,22 @@ class BacktestHandler(BaseHTTPRequestHandler):
             qs = urllib.parse.parse_qs(parsed.query)
             symbol = qs.get("symbol", [""])[0].strip()
             timeframe = qs.get("timeframe", ["H1"])[0].strip()
+            include_risk = qs.get("include_risk", ["1"])[0].strip() not in ("0", "false", "False")
             try:
                 spec = fetch_symbol_spec(symbol)
                 all_bars = fetch_market_bars(symbol, timeframe)
                 is_bars, _ = split_is_oos(all_bars)
+                is_cutoff_ts = int(is_bars[-1]["time"])
+                is_risk = fetch_global_risk_history(max_release_ts=is_cutoff_ts) if include_risk else []
                 self._send_json(200, {
                     "symbol": symbol,
                     "timeframe": timeframe,
-                    "split_note": f"仅返回前 {int(IS_RATIO*100)}% IS 样本，后 {int((1-IS_RATIO)*100)}% OOS 已物理隔离",
+                    "split_note": f"仅返回前 {int(IS_RATIO*100)}% IS 样本与严格截断至 IS 截止时刻的 L0 风险历史，后 {int((1-IS_RATIO)*100)}% OOS 已物理隔离",
                     "spec": spec,
                     "count": len(is_bars),
                     "bars": is_bars,
+                    "risk_count": len(is_risk),
+                    "risk_history": is_risk,
                 })
             except Exception as exc:
                 self._send_json(400, {"detail": str(exc)})
@@ -522,7 +586,7 @@ class BacktestHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self._send_json(400, {"detail": str(exc)})
             except Exception as exc:
-                logger.exception("转发 WF-10 选标提案异常")
+                logger.exception("转发 WF-11 选标提案异常")
                 self._send_json(502, {"detail": str(exc)})
             return
 
@@ -532,11 +596,18 @@ class BacktestHandler(BaseHTTPRequestHandler):
             timeframe = str(body.get("timeframe", "H1")).strip()
             params = body.get("params") or {}
             initial_equity = float(body.get("initial_equity", 10000.0))
+            l0_mode = str(body.get("l0_risk_gate_mode", "off") or "off").strip().lower()
+            compare_l0 = bool(body.get("compare_l0_gate", False))
 
             spec = fetch_symbol_spec(symbol)
             all_bars = fetch_market_bars(symbol, timeframe)
             is_bars, oos_bars = split_is_oos(all_bars)
             source = self._resolve_strategy_source(body)
+
+            is_cutoff_ts = int(is_bars[-1]["time"])
+            oos_cutoff_ts = int(oos_bars[-1]["time"])
+            # 物理隔离：IS 沙箱绝不接收任何 release_time > is_cutoff_ts 的 OOS 风险记录
+            is_risk_history = fetch_global_risk_history(max_release_ts=is_cutoff_ts)
 
             if parsed.path == "/evaluate/is":
                 res = execute_in_sandbox(
@@ -547,8 +618,29 @@ class BacktestHandler(BaseHTTPRequestHandler):
                     initial_equity=initial_equity,
                     n_trials=1,
                     min_trades=15,
+                    risk_history=is_risk_history,
+                    l0_risk_gate_mode=l0_mode,
                 )
-                self._send_json(200, {"stage": "IS_ONLY", "symbol": symbol, "timeframe": timeframe, **res})
+                resp_body: dict[str, Any] = {"stage": "IS_ONLY", "symbol": symbol, "timeframe": timeframe, **res}
+                if compare_l0 and res.get("audit_passed"):
+                    alt_mode = "scale_and_halt_crisis" if l0_mode == "off" else "off"
+                    alt_res = execute_in_sandbox(
+                        strategy_source=source,
+                        spec=spec,
+                        bars=is_bars,
+                        params=params,
+                        initial_equity=initial_equity,
+                        n_trials=1,
+                        min_trades=15,
+                        risk_history=is_risk_history,
+                        l0_risk_gate_mode=alt_mode,
+                    )
+                    resp_body["ab_comparison"] = {
+                        "baseline_mode": l0_mode,
+                        "compare_mode": alt_mode,
+                        "compare_metrics": alt_res.get("metrics"),
+                    }
+                self._send_json(200, resp_body)
                 return
 
             if parsed.path == "/evaluate/oos":
@@ -568,16 +660,21 @@ class BacktestHandler(BaseHTTPRequestHandler):
                     strategy_source=source, spec=spec, bars=is_bars,
                     params=params, initial_equity=initial_equity,
                     n_trials=total_trials + 1, min_trades=15,
+                    risk_history=is_risk_history,
+                    l0_risk_gate_mode=l0_mode,
                 )
                 if not is_res["audit_passed"]:
                     log_oos_eval(strategy_id, git_commit, None, None, None, None, False, is_res)
                     self._send_json(200, {"stage": "OOS_GATE", "passed": False, "gate_reasons": ["AST 静态审计未通过"], "is_result": is_res, "oos_result": None})
                     return
 
+                oos_risk_history = fetch_global_risk_history(max_release_ts=oos_cutoff_ts)
                 oos_res = execute_in_sandbox(
                     strategy_source=source, spec=spec, bars=oos_bars,
                     params=params, initial_equity=initial_equity,
                     n_trials=total_trials + 1, min_trades=5,
+                    risk_history=oos_risk_history,
+                    l0_risk_gate_mode=l0_mode,
                 )
 
                 is_m = is_res["metrics"]

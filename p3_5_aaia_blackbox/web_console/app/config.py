@@ -28,10 +28,10 @@ HERMES_AGENTS: tuple[HermesAgentSpec, ...] = (
     HermesAgentSpec("cio-advisor", "NUC", "NUC_HERMES_HOST", "host.docker.internal", 8647, "投委顾问", "HITL_ADVISORY", "gemini-4-carbon"),
     HermesAgentSpec("macro", "NUC", "NUC_HERMES_HOST", "host.docker.internal", 8648, "宏观禁交", "L1_RESEARCH", "deepseek-chat"),
     HermesAgentSpec("sre", "NUC", "NUC_HERMES_HOST", "host.docker.internal", 8649, "运维值守", "OPS_EXEC", "deepseek-chat"),
-    # Mac M5 Pro 研究算力面 (3 席：researcher/constructor 走 Google OAuth gemini-4-neon，quantdev 默认本地 oMLX)
-    HermesAgentSpec("researcher", "MAC", "MAC_HERMES_HOST", "100.91.179.27", 8651, "一防策略研究", "L1_RESEARCH", "gemini-4-neon (Google OAuth)"),
-    HermesAgentSpec("constructor", "MAC", "MAC_HERMES_HOST", "100.91.179.27", 8652, "一防组合构建", "L1_RESEARCH", "gemini-4-neon (Google OAuth)"),
-    HermesAgentSpec("quantdev", "MAC", "MAC_HERMES_HOST", "100.91.179.27", 8653, "一防策略编码", "L1_RESEARCH", "Qwen4-35B-A3B-4bit"),
+    # Mac M5 Pro 本地研发面 (3 席，支持动态切换 LLM，现行基准 Gemini 4 Neon High)
+    HermesAgentSpec("researcher", "MAC", "MAC_HERMES_HOST", "100.91.179.27", 8651, "一防策略研究", "L1_RESEARCH", "gemini-4-neon (high)"),
+    HermesAgentSpec("constructor", "MAC", "MAC_HERMES_HOST", "100.91.179.27", 8652, "一防组合构建", "L1_RESEARCH", "gemini-4-neon (high)"),
+    HermesAgentSpec("quantdev", "MAC", "MAC_HERMES_HOST", "100.91.179.27", 8653, "一防策略编码", "L1_RESEARCH", "gemini-4-neon (high)"),
 )
 
 
@@ -54,7 +54,11 @@ class Settings:
         self.backtest_url: str = os.environ.get("BACKTEST_BASE_URL", "http://host.docker.internal:8702").rstrip("/")
         self.relay_url: str = os.environ.get("RELAY_BASE_URL", "http://host.docker.internal:8701").rstrip("/")
         self.hk_bridge_url: str = os.environ.get("HK_BRIDGE_URL", "http://100.84.210.46:8700").rstrip("/")
+        self.frm_bridge_url: str = os.environ.get("FRM_BRIDGE_URL", "http://host.docker.internal:8703").rstrip("/")
+        self.frm_service_token: str = os.environ.get("FRM_QUANT_SERVICE_TOKEN", "").strip()
         self.mac_host: str = os.environ.get("MAC_HERMES_HOST", "100.91.179.27").strip()
+        self.mac_llm_admin_url: str = os.environ.get("MAC_LLM_ADMIN_URL", f"http://{self.mac_host}:8650").rstrip("/")
+        self.mac_llm_admin_token: str = os.environ.get("MAC_LLM_ADMIN_TOKEN", "").strip()
         self.nuc_host: str = os.environ.get("NUC_HERMES_HOST", "host.docker.internal").strip()
 
         self.scripts_root: Path = Path(os.environ.get("SCRIPTS_ROOT", "/scripts")).resolve()

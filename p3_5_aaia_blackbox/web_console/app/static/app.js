@@ -140,15 +140,16 @@
     document.querySelectorAll("#sidebar-nav .nav-item").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.view === viewName);
     });
-    ["overview", "hermes", "n8n", "infra", "pipeline", "audit"].forEach((v) => {
+    ["overview", "global-risk", "hermes", "n8n", "infra", "pipeline", "audit"].forEach((v) => {
       const el = $(`view-${v}`);
       if (el) el.classList.toggle("hidden", v !== viewName);
     });
-    // 总览页保持极简清爽，不展示重型执行工作台；点击其他功能页（含归档跳转）时显示工作台
+    // 总览与智能体矩阵保持清爽；全球风险页与其他功能页展示统一工作台（承接同步/脚本实时日志）
     const showWb = viewName !== "overview" && viewName !== "hermes";
     $("workbench-section").classList.toggle("hidden", !showWb);
 
-    if (viewName === "overview") loadOverview();
+    if (viewName === "overview") { loadOverview(); loadL0Summary(); }
+    if (viewName === "global-risk") { loadL0Summary(); loadL0History(0); loadL0Snapshots(); }
     if (viewName === "hermes") loadHermesHealth();
     if (viewName === "n8n") loadN8nStatus();
   }
@@ -261,7 +262,7 @@
                 </div>
                 <span class="news-window ${isHigh ? "" : "med"}">禁交窗 ${escapeHtml(ev.start_cst)} ~ ${escapeHtml(ev.end_cst)} CST</span>
               </div>
-              <div class="news-desc">由 <span class="mono">${escapeHtml(ev.source_agent)}</span> 写入 <span class="mono">blackout_events</span>（UTC: ${escapeHtml(ev.start_utc)}）</div>
+              <div class="news-desc">由 <span class="mono">${escapeHtml(ev.source_agent)}</span> 写入 <span class="mono">blackout_events</span>${ev.start_utc ? `（UTC: ${escapeHtml(ev.start_utc)}）` : ""}</div>
               <div class="news-tags"><span class="sym-tag">${escapeHtml(ev.symbol)}</span></div>
             </div>
           `;
@@ -373,11 +374,28 @@
       $("hermes-nuc-grid").innerHTML = data.agents.filter((a) => a.node === "NUC").map(renderTile).join("");
       $("hermes-mac-grid").innerHTML = data.agents.filter((a) => a.node === "MAC").map(renderTile).join("");
 
+      // 同步更新 Mac 3 席模型切换桥状态与副标题
+      if (data.mac_llm) {
+        const ml = data.mac_llm;
+        const b = $("mac-llm-bridge-badge");
+        if (b) {
+          b.textContent = ml.admin_online ? "受控切换桥 :8650 在线" : "离线降级 (生成本机命令)";
+          b.className = ml.admin_online ? "badge green" : "badge amber";
+        }
+        const rolesObj = ml.roles || {};
+        const rModel = rolesObj.researcher ? `${rolesObj.researcher.model} (${rolesObj.researcher.reasoning_effort})` : "gemini-4-neon (high)";
+        const sub = $("mac-llm-subtitle");
+        if (sub) sub.textContent = `现行模型：${rModel} · 支持按席位动态切换`;
+      }
+
       const infraItems = [
         { title: "NUC Bridge Relay (:8701)", d: data.infra.relay, desc: "HMAC 跨境签名中继（零 LLM）" },
         { title: "NUC OOS Backtest (:8702)", d: data.infra.backtest, desc: "AST 静态审计 + 确定性回测沙盒" },
         { title: "HK MT5 Bridge (:8700)", d: data.infra.hk_bridge, desc: "香港节点 VTMarkets-Demo 只读桥" },
       ];
+      if (data.infra.frm_bridge) {
+        infraItems.push({ title: "Global FRM V2 (:8703)", d: data.infra.frm_bridge, desc: "L0 全球系统性风险确定性算核" });
+      }
       $("infra-services-grid").innerHTML = infraItems.map((x) => `
         <div class="agent-tile ${x.d.online ? "" : "offline"}">
           <div class="agent-tile-head">
@@ -399,6 +417,12 @@
       $("svg-wf01-meta").textContent = `market_bars · ${d.wf01_total_bars || 0} 根`;
       $("svg-wf02-meta").textContent = `生效事件 ${d.wf02_active_events || 0} · ${d.wf02_last_sync || "--"}`;
       $("svg-wf07-meta").textContent = `${d.wf07_state || "Unknown"} · ${d.wf07_last_hb || "--"}`;
+      if ($("svg-wf10-meta")) {
+        $("svg-wf10-meta").textContent = `${d.wf10_regime || "N/A"} · ${d.wf10_last_sync || "--"}`;
+      }
+      if ($("svg-wf11-meta")) {
+        $("svg-wf11-meta").textContent = `活跃池 ${d.wf11_active_symbols ?? "--"} · ${d.wf11_last_review || "--"}`;
+      }
       $("svg-wf04-meta").textContent = `最近生成: ${d.wf04_last_report || "--"}`;
       $("svg-wf09-meta").textContent = `q:${d.wf09_queued || 0} run:${d.wf09_running || 0} ok:${d.wf09_done || 0}`;
       $("svg-wf05-meta").textContent = `策略总数: ${d.wf05_strategies_count || 0}`;
@@ -542,6 +566,11 @@
             renderHkDiagResult(job.json_content);
             loadHermesHealth();
             if (job.action === "hk_heal") loadOverview();
+          }
+          if (String(job.action || "").startsWith("frm_l0_sync_")) {
+            loadL0Summary();
+            loadL0History(0);
+            loadL0Snapshots();
           }
           loadArchives();
         }
@@ -773,6 +802,96 @@
     });
 
     // 登录 / 登出
+    const pillL0 = $("pill-l0");
+    if (pillL0) pillL0.addEventListener("click", () => switchView("global-risk"));
+
+    document.querySelectorAll("#l0-range-group .l0-range-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("#l0-range-group .l0-range-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        l0State.days = Number(btn.dataset.days || 180);
+        l0State.startDate = "";
+        l0State.endDate = "";
+        if ($("l0-filter-start")) $("l0-filter-start").value = "";
+        if ($("l0-filter-end")) $("l0-filter-end").value = "";
+        loadL0History(0);
+      });
+    });
+
+    const btnL0Apply = $("btn-l0-apply-filter");
+    if (btnL0Apply) {
+      btnL0Apply.addEventListener("click", () => {
+        l0State.regime = $("l0-filter-regime").value;
+        l0State.startDate = $("l0-filter-start").value;
+        l0State.endDate = $("l0-filter-end").value;
+        loadL0History(0);
+      });
+    }
+    const btnL0Ref = $("btn-l0-refresh");
+    if (btnL0Ref) btnL0Ref.addEventListener("click", () => { loadL0Summary(); loadL0History(l0State.offset); loadL0Snapshots(); });
+    const btnL0Prev = $("btn-l0-prev");
+    if (btnL0Prev) btnL0Prev.addEventListener("click", () => loadL0History(Math.max(0, l0State.offset - l0State.limit)));
+    const btnL0Next = $("btn-l0-next");
+    if (btnL0Next) btnL0Next.addEventListener("click", () => loadL0History(l0State.offset + l0State.limit));
+
+    const tabHist = $("btn-l0-tab-history");
+    const tabSnap = $("btn-l0-tab-snapshots");
+    if (tabHist && tabSnap) {
+      tabHist.addEventListener("click", () => {
+        l0State.tab = "history";
+        tabHist.classList.add("active");
+        tabSnap.classList.remove("active");
+        $("l0-panel-history").classList.remove("hidden");
+        $("l0-panel-snapshots").classList.add("hidden");
+        $("l0-table-count").textContent = `共 ${l0State.total} 条因果日频记录`;
+      });
+      tabSnap.addEventListener("click", () => {
+        l0State.tab = "snapshots";
+        tabSnap.classList.add("active");
+        tabHist.classList.remove("active");
+        $("l0-panel-snapshots").classList.remove("hidden");
+        $("l0-panel-history").classList.add("hidden");
+        loadL0Snapshots();
+      });
+    }
+
+    const btnSyncInc = $("btn-l0-sync-inc");
+    if (btnSyncInc) {
+      btnSyncInc.addEventListener("click", () => triggerJob("/api/jobs/frm_sync", { mode: "incremental", days: 14 }));
+    }
+    const btnSyncBack = $("btn-l0-sync-backfill");
+    if (btnSyncBack) {
+      btnSyncBack.addEventListener("click", () => {
+        if (!window.confirm("确认执行 L0 全球风险全量历史回补（2019–至今约 1800 天）？该操作幂等且安全，耗时约 5–15 秒。")) return;
+        triggerJob("/api/jobs/frm_sync", { mode: "backfill", days: 2500 });
+      });
+    }
+
+    const presetSel = $("mac-llm-preset");
+    if (presetSel) {
+      const syncPresetFields = () => {
+        const p = presetSel.value;
+        const customRow = $("mac-llm-custom-row");
+        if (customRow) customRow.classList.toggle("hidden", Boolean(p));
+      };
+      presetSel.addEventListener("change", syncPresetFields);
+      syncPresetFields();
+    }
+    const btnMacApply = $("btn-mac-llm-apply");
+    if (btnMacApply) btnMacApply.addEventListener("click", handleMacLlmSwitch);
+    const btnCopyCli = $("btn-copy-mac-cli");
+    if (btnCopyCli) {
+      btnCopyCli.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText($("mac-llm-cli-cmd").textContent || "");
+          btnCopyCli.textContent = "已复制 ✓";
+          setTimeout(() => { btnCopyCli.textContent = "复制本机命令"; }, 1800);
+        } catch {
+          btnCopyCli.textContent = "请手动复制";
+        }
+      });
+    }
+
     const doLogin = async () => {
       const errBox = $("login-error");
       errBox.classList.add("hidden");
@@ -798,14 +917,302 @@
     });
   }
 
+  /* ---- P3.6 L0 全球风险历史记录与 Mac 模型切换 ---- */
+  const l0State = { days: 180, regime: "ALL", startDate: "", endDate: "", limit: 50, offset: 0, total: 0, tab: "history" };
+
+  function regimeBadgeClass(regime) {
+    const r = String(regime || "").toUpperCase();
+    if (r === "NORMAL") return "green";
+    if (r === "FRAGILE") return "amber";
+    if (r === "STRESS" || r === "CRISIS") return "red";
+    return "";
+  }
+
+  function updateL0ExportLink() {
+    const el = $("link-l0-export-csv");
+    if (!el) return;
+    const qs = new URLSearchParams({
+      days: String(l0State.days),
+      regime: l0State.regime,
+      start_date: l0State.startDate,
+      end_date: l0State.endDate,
+    });
+    el.href = `/api/l0/history/export.csv?${qs.toString()}`;
+  }
+
+  async function loadL0Summary() {
+    try {
+      const d = await apiFetch("/api/l0/summary");
+      const active = d.active || null;
+      const db = d.db || {};
+      const hm = db.history_meta || {};
+      const sm = db.snapshot_meta || {};
+
+      // 更新顶部 L0 遥测徽章与左侧菜单徽章
+      const pill = $("pill-l0");
+      const navBadge = $("nav-l0-badge");
+      if (active && active.regime) {
+        const rc = regimeBadgeClass(active.regime);
+        const dotCls = rc === "green" ? "green" : (rc === "amber" ? "amber" : "red");
+        if (pill) {
+          pill.className = `telemetry-pill telemetry-pill-btn mono ${rc === "green" ? "ok" : (rc === "amber" ? "warn" : "err")}`;
+          pill.innerHTML = `<span class="dot ${dotCls}"></span>L0: ${escapeHtml(active.regime)} ${Number(active.composite_stress_score ?? 0).toFixed(1)}`;
+        }
+        if (navBadge) {
+          navBadge.textContent = String(active.regime);
+          navBadge.className = `nav-badge ${rc === "amber" ? "amber" : ""}`;
+        }
+      } else if (pill) {
+        pill.className = "telemetry-pill telemetry-pill-btn mono warn";
+        pill.innerHTML = `<span class="dot amber"></span>L0: 待同步`;
+      }
+
+      const srcBadge = $("l0-source-badge");
+      if (srcBadge) {
+        const srcText = d.source === "FRM_LIVE_8703" ? "实时直连 :8703" : (d.source === "PG_SNAPSHOT_FALLBACK" ? "数据库归档回退" : "待初始化同步");
+        srcBadge.textContent = srcText;
+        srcBadge.className = d.live_connected ? "badge green" : "badge amber";
+      }
+
+      if ($("l0-kpi-regime")) {
+        const reg = active?.regime || "UNINITIALIZED";
+        $("l0-kpi-regime").textContent = reg;
+        $("l0-kpi-regime").className = `kpi-value ${regimeBadgeClass(reg)}`;
+        $("l0-kpi-trust").textContent = active?.data_trust_status || (d.live_connected ? "LIVE" : "PG_CACHE");
+        $("l0-kpi-trust").className = `badge ${active?.data_trust_status === "VERIFIED_LIVE" ? "green" : "amber"}`;
+        $("l0-kpi-score").textContent = active
+          ? `压力分 ${Number(active.composite_stress_score ?? 0).toFixed(1)} / 100 · 5d 斜率 ${Number(active.stress_slope_5d ?? 0) >= 0 ? "+" : ""}${Number(active.stress_slope_5d ?? 0).toFixed(1)}`
+          : "尚未写入 L0 数据，请点击右上角同步";
+        $("l0-kpi-scale").textContent = active ? `${Number(active.global_position_scale ?? 1).toFixed(2)}x` : "--";
+        $("l0-kpi-hash").textContent = `Snapshot #${active?.snapshot_hash || "--"}`;
+        $("l0-kpi-days").textContent = `${hm.total_days || 0} 天`;
+        $("l0-kpi-range").textContent = hm.min_date ? `${hm.min_date} ~ ${hm.max_date}` : "点击「全量历史回补」拉取 2019–至今";
+        $("l0-kpi-snaps").textContent = `${sm.total_snapshots || 0} 条`;
+        $("l0-kpi-transitions").textContent = `体制跳变记录 ${sm.regime_transitions || 0} 次`;
+      }
+
+      // 渲染 6 大资产桶通用风险闸门
+      const bGrid = $("l0-bucket-grid");
+      if (bGrid) {
+        const gates = (d.live_gate && d.live_gate.bucket_risk_gates) || (db.latest_snapshot && db.latest_snapshot.bucket_risk_gates) || [];
+        if (Array.isArray(gates) && gates.length > 0) {
+          bGrid.innerHTML = gates.map((g) => {
+            const sc = Number(g.bucket_position_scale ?? 1);
+            const cls = g.bucket_halt_recommended || sc <= 0.25 ? "danger" : (sc <= 0.6 ? "warn" : "");
+            return `
+              <div class="bucket-card ${cls}">
+                <div class="bucket-title">${escapeHtml(g.bucket)}</div>
+                <div class="bucket-scale">${sc.toFixed(2)}x</div>
+                <div class="bucket-meta">均 ES ${Number(g.avg_es_1d_pct ?? 0).toFixed(2)}% · ${g.asset_count || 0} 标的</div>
+                <div class="bucket-meta">${g.bucket_halt_recommended ? "⚠ 建议禁行" : "✓ 放行受控"}</div>
+              </div>
+            `;
+          }).join("");
+        } else if (db.latest_history && db.latest_history.bucket_scales && Object.keys(db.latest_history.bucket_scales).length > 0) {
+          bGrid.innerHTML = Object.entries(db.latest_history.bucket_scales).map(([k, v]) => {
+            const sc = Number(v);
+            const cls = sc <= 0.25 ? "danger" : (sc <= 0.6 ? "warn" : "");
+            return `
+              <div class="bucket-card ${cls}">
+                <div class="bucket-title">${escapeHtml(k)}</div>
+                <div class="bucket-scale">${sc.toFixed(2)}x</div>
+                <div class="bucket-meta">来自因果历史最新日</div>
+              </div>
+            `;
+          }).join("");
+        } else {
+          bGrid.innerHTML = `<div class="card-sub" style="grid-column:1/-1;">尚未采集到 6 大资产桶数据；请确认 NUC Global FRM (:8703) 已更新并点击上方「增量同步」或「全量历史回补」。</div>`;
+        }
+      }
+    } catch (err) {
+      console.error("loadL0Summary failed:", err);
+    }
+  }
+
+  function renderL0SvgChart(points) {
+    const svg = $("l0-chart-svg");
+    if (!svg) return;
+    const W = 920, H = 220, padL = 42, padR = 16, padT = 14, padB = 26;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+
+    const yFor = (score) => padT + plotH * (1 - Math.max(0, Math.min(100, Number(score || 0))) / 100);
+    const guides = [
+      { v: 75, label: "75 CRISIS", color: "#dc2626" },
+      { v: 55, label: "55 STRESS", color: "#b45309" },
+      { v: 38, label: "38 FRAGILE", color: "#1d4ed8" },
+    ];
+    let html = "";
+    guides.forEach((g) => {
+      const y = yFor(g.v).toFixed(1);
+      html += `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="${g.color}" stroke-dasharray="4 4" stroke-opacity="0.55" stroke-width="1"/>`;
+      html += `<text x="4" y="${Number(y) + 3}" font-size="10" fill="${g.color}" font-family="ui-monospace,monospace">${g.v}</text>`;
+    });
+    html += `<line x1="${padL}" y1="${padT + plotH}" x2="${W - padR}" y2="${padT + plotH}" stroke="#bcc6d4" stroke-width="1"/>`;
+
+    if (!Array.isArray(points) || points.length === 0) {
+      html += `<text x="${W / 2}" y="${H / 2}" text-anchor="middle" font-size="13" fill="#64748b">暂无历史序列数据（点击「全量历史回补」拉取 2019–至今因果序列）</text>`;
+      svg.innerHTML = html;
+      return;
+    }
+
+    const n = points.length;
+    const xFor = (i) => (n === 1 ? padL + plotW / 2 : padL + (i / (n - 1)) * plotW);
+    const polyPts = points.map((p, i) => `${xFor(i).toFixed(1)},${yFor(p.composite_stress_score).toFixed(1)}`).join(" ");
+    const areaPts = `${xFor(0).toFixed(1)},${(padT + plotH).toFixed(1)} ${polyPts} ${xFor(n - 1).toFixed(1)},${(padT + plotH).toFixed(1)}`;
+    html += `<polygon points="${areaPts}" fill="#1d4ed8" fill-opacity="0.09"/>`;
+    html += `<polyline points="${polyPts}" fill="none" stroke="#111317" stroke-width="1.8" stroke-linejoin="round"/>`;
+
+    // 标出 STRESS/CRISIS 峰值点及首尾日期
+    const step = Math.max(1, Math.floor(n / 80));
+    for (let i = 0; i < n; i += step) {
+      const p = points[i];
+      if (p.regime === "CRISIS" || p.regime === "STRESS") {
+        const c = p.regime === "CRISIS" ? "#dc2626" : "#b45309";
+        html += `<circle cx="${xFor(i).toFixed(1)}" cy="${yFor(p.composite_stress_score).toFixed(1)}" r="2.6" fill="${c}"><title>${escapeHtml(p.ref_date)} · ${escapeHtml(p.regime)} · ${p.composite_stress_score}</title></circle>`;
+      }
+    }
+    const last = points[n - 1];
+    html += `<circle cx="${xFor(n - 1).toFixed(1)}" cy="${yFor(last.composite_stress_score).toFixed(1)}" r="4" fill="#1d4ed8"><title>${escapeHtml(last.ref_date)} · ${escapeHtml(last.regime)} · ${last.composite_stress_score}</title></circle>`;
+
+    const labelIdxs = n >= 4 ? [0, Math.floor(n / 3), Math.floor((2 * n) / 3), n - 1] : [0, n - 1];
+    labelIdxs.forEach((idx, k) => {
+      const anchor = k === 0 ? "start" : (k === labelIdxs.length - 1 ? "end" : "middle");
+      html += `<text x="${xFor(idx).toFixed(1)}" y="${H - 6}" text-anchor="${anchor}" font-size="10" fill="#64748b" font-family="ui-monospace,monospace">${escapeHtml(points[idx].ref_date)}</text>`;
+    });
+    svg.innerHTML = html;
+  }
+
+  async function loadL0History(offset = 0) {
+    l0State.offset = Math.max(0, offset);
+    updateL0ExportLink();
+    try {
+      const qs = new URLSearchParams({
+        days: String(l0State.days),
+        regime: l0State.regime,
+        start_date: l0State.startDate,
+        end_date: l0State.endDate,
+        limit: String(l0State.limit),
+        offset: String(l0State.offset),
+      });
+      const d = await apiFetch(`/api/l0/history?${qs.toString()}`);
+      l0State.total = Number(d.total || 0);
+      const rows = d.rows || [];
+      renderL0SvgChart(d.chart_series || []);
+      if ($("l0-table-count") && l0State.tab === "history") {
+        $("l0-table-count").textContent = `共 ${l0State.total} 条因果日频记录`;
+      }
+      const tbody = $("l0-history-tbody");
+      if (tbody) {
+        if (rows.length === 0) {
+          tbody.innerHTML = `<tr><td colspan="13" class="card-sub">当前筛选条件下暂无记录（请确认已初始化表并执行一次回补同步）。</td></tr>`;
+        } else {
+          const fmt = (v, suf = "") => (v === null || v === undefined ? "--" : `${v}${suf}`);
+          tbody.innerHTML = rows.map((r) => `
+            <tr>
+              <td class="mono">${escapeHtml(r.ref_date)}</td>
+              <td class="mono" style="color:var(--text-muted);">${escapeHtml(r.release_time)}</td>
+              <td><span class="badge ${regimeBadgeClass(r.regime)}">${escapeHtml(r.regime)}</span></td>
+              <td class="mono"><strong>${fmt(r.composite_stress_score)}</strong></td>
+              <td class="mono">${r.stress_slope_5d >= 0 ? "+" : ""}${fmt(r.stress_slope_5d)}</td>
+              <td class="mono">${Number(r.global_position_scale ?? 0).toFixed(2)}x</td>
+              <td class="mono">${fmt(r.spy_ewma_es_975_pct, "%")}</td>
+              <td class="mono">${fmt(r.vix_term_ratio)}</td>
+              <td class="mono">${fmt(r.move)}</td>
+              <td class="mono">${fmt(r.hy_oas_pct, "%")}</td>
+              <td class="mono">${fmt(r.fed_net_liq_bn)}</td>
+              <td class="mono">${fmt(r.absorption_ratio_pct, "%")}</td>
+              <td class="mono">${fmt(r.carry_unwind_score)}</td>
+            </tr>
+          `).join("");
+        }
+      }
+      const page = Math.floor(l0State.offset / l0State.limit) + 1;
+      const totalPages = Math.max(1, Math.ceil(l0State.total / l0State.limit));
+      if ($("l0-page-info")) $("l0-page-info").textContent = `第 ${page} / ${totalPages} 页（每页 ${l0State.limit} 条）`;
+      if ($("btn-l0-prev")) $("btn-l0-prev").disabled = l0State.offset <= 0;
+      if ($("btn-l0-next")) $("btn-l0-next").disabled = l0State.offset + l0State.limit >= l0State.total;
+    } catch (err) {
+      console.error("loadL0History failed:", err);
+    }
+  }
+
+  async function loadL0Snapshots() {
+    try {
+      const d = await apiFetch("/api/l0/snapshots?limit=100");
+      const snaps = d.snapshots || [];
+      if ($("l0-table-count") && l0State.tab === "snapshots") {
+        $("l0-table-count").textContent = `共 ${d.total || 0} 条不可篡改快照留档`;
+      }
+      const tbody = $("l0-snapshots-tbody");
+      if (!tbody) return;
+      if (snaps.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="9" class="card-sub">暂无实盘快照留档记录（执行一次同步后自动生成首条不可篡改快照）。</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = snaps.map((s) => `
+        <tr>
+          <td class="mono">#${s.id}</td>
+          <td class="mono">${escapeHtml(s.observed_cst || "")}</td>
+          <td class="mono">${escapeHtml(String(s.snapshot_hash || "").slice(0, 12))}</td>
+          <td><span class="badge ${s.data_trust_status === "VERIFIED_LIVE" ? "green" : "amber"}">${escapeHtml(s.data_trust_status || "")}</span></td>
+          <td>${s.regime_changed ? `<span class="badge red">跳变</span> ` : ""}${escapeHtml(s.prev_regime || "INIT")} → <span class="badge ${regimeBadgeClass(s.regime)}">${escapeHtml(s.regime)}</span></td>
+          <td class="mono"><strong>${s.composite_stress_score}</strong></td>
+          <td class="mono">${Number(s.global_position_scale ?? 0).toFixed(2)}x</td>
+          <td>${s.trading_halt_recommended ? `<span class="badge red">建议停机</span>` : `<span class="badge green">正常放行</span>`}</td>
+          <td class="mono">${escapeHtml(s.trigger_source || "")}</td>
+        </tr>
+      `).join("");
+    } catch (err) {
+      console.error("loadL0Snapshots failed:", err);
+    }
+  }
+
+  async function handleMacLlmSwitch() {
+    const btn = $("btn-mac-llm-apply");
+    const role = $("mac-llm-role").value;
+    const preset = $("mac-llm-preset").value;
+    const payload = {
+      role,
+      preset,
+      provider: $("mac-llm-provider").value,
+      model: $("mac-llm-model").value,
+      reasoning_effort: $("mac-llm-effort").value,
+      restart: true,
+    };
+    const msgEl = $("mac-llm-status-msg");
+    if (btn) { btn.disabled = true; btn.textContent = "正在切换并重启网关..."; }
+    if (msgEl) msgEl.textContent = "正在提交模型切换请求...";
+    try {
+      const res = await apiFetch("/api/mac/llm/switch", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      if (msgEl) msgEl.textContent = res.message || "切换完成";
+      if (res.cli_command && $("mac-llm-cli-box") && $("mac-llm-cli-cmd")) {
+        $("mac-llm-cli-cmd").textContent = res.cli_command;
+        $("mac-llm-cli-box").classList.toggle("hidden", Boolean(res.applied_remote));
+      }
+      await loadHermesHealth();
+    } catch (err) {
+      if (msgEl) msgEl.textContent = `切换失败: ${err.message}`;
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = "✓ 应用并切换 Mac 席位模型"; }
+    }
+  }
+
   async function bootstrapData() {
-    await Promise.allSettled([loadOverview(), loadHermesHealth(), loadN8nStatus(), loadArchives()]);
+    await Promise.allSettled([loadOverview(), loadL0Summary(), loadHermesHealth(), loadN8nStatus(), loadArchives()]);
   }
 
   async function init() {
     bindEvents();
     try {
       const me = await apiFetch("/api/auth/me");
+      if (!me || !me.authenticated) {
+        $("login-modal").classList.remove("hidden");
+        return;
+      }
       $("user-badge").textContent = `Human CIO (${me.user}) · 已认证`;
       if (me.n8n_public_url) $("btn-top-n8n").href = me.n8n_public_url;
       await bootstrapData();

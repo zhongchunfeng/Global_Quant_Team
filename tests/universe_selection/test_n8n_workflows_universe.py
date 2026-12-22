@@ -1,4 +1,4 @@
-"""Task 5 (及 Task 7 扩展) TDD 测试：验证 WF-10 标的准入对抗评审工作流结构与合规安全约束。"""
+"""Task 5 (及 P3.6/P3.7 合龙) TDD 测试：验证 WF-11 动态选标与 WF-10 L0 全球风险等全量工作流结构与安全约束。"""
 
 from __future__ import annotations
 
@@ -8,21 +8,26 @@ import re
 import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
-WF10_PATH = REPO_ROOT / "p3_5_aaia_blackbox" / "n8n_workflows" / "WF-10_universe_admission_review.json"
+WF11_PATH = REPO_ROOT / "p3_5_aaia_blackbox" / "n8n_workflows" / "WF-11_universe_admission_review.json"
+WF10_L0_PATH = REPO_ROOT / "p3_6_global_risk_layer" / "n8n_workflows" / "WF-10_l0_global_risk_sync.json"
+WF04_V3_PATH = REPO_ROOT / "p3_6_global_risk_layer" / "n8n_workflows" / "WF-04_pm_daily_report_v3_l0_risk.json"
+WF06_V3_PATH = REPO_ROOT / "p3_6_global_risk_layer" / "n8n_workflows" / "WF-06_ic_committee_review_v3_l0_risk.json"
 
 
 class TestUniverseN8nWorkflows(unittest.TestCase):
-    def test_wf10_structure_security_and_aaia_fail_closed(self) -> None:
-        self.assertTrue(WF10_PATH.exists(), f"缺少工作流文件: {WF10_PATH}")
-        raw = WF10_PATH.read_text(encoding="utf-8")
+    def test_wf11_structure_security_and_aaia_fail_closed(self) -> None:
+        self.assertTrue(WF11_PATH.exists(), f"缺少重编后的 WF-11 工作流文件: {WF11_PATH}")
+        raw = WF11_PATH.read_text(encoding="utf-8")
         wf = json.loads(raw)
         nodes = wf.get("nodes") or []
         self.assertGreaterEqual(len(nodes), 9)
 
-        # 1. Webhook 路径正确
+        # 1. Webhook 路径正确（已统一重编为 WF-11，消除与 L0 风险同步 WF-10 撞号）
         webhooks = [n for n in nodes if n.get("type") == "n8n-nodes-base.webhook"]
         self.assertEqual(len(webhooks), 1)
-        self.assertEqual(webhooks[0]["parameters"]["path"], "wf10/universe-propose")
+        self.assertEqual(webhooks[0]["parameters"]["path"], "wf11/universe-propose")
+        self.assertIn("workflow_id: 'WF-11'", raw)
+        self.assertNotIn("workflow_id: 'WF-10'", raw)
 
         # 2. 包含独立调用 :8701/symbols/catalog 复核节点与二防 risk (:8644) 节点
         http_nodes = [n for n in nodes if n.get("type") == "n8n-nodes-base.httpRequest"]
@@ -99,6 +104,18 @@ class TestUniverseN8nWorkflows(unittest.TestCase):
         self.assertIn("google-oauth", raw)
         self.assertIn("gemini-4-neon", raw)
         self.assertNotIn("model_provider: 'omlx-local'", raw)
+
+    def test_p36_wf10_and_v3_workflows_security_and_structure(self) -> None:
+        for path in (WF10_L0_PATH, WF04_V3_PATH, WF06_V3_PATH):
+            self.assertTrue(path.exists(), f"缺少 P3.6 工作流文件: {path}")
+            raw = path.read_text(encoding="utf-8")
+            _wf = json.loads(raw)
+            self.assertIn(":8703/api/v1/quant-team/", raw)
+            self.assertNotRegex(raw, r"open\.feishu\.cn/open-apis/bot/v2/hook/[0-9a-f-]{16,}")
+            self.assertNotRegex(raw, r"\bsk-[A-Za-z0-9_-]{16,}")
+        self.assertIn("global_risk_regime_history", WF10_L0_PATH.read_text(encoding="utf-8"))
+        self.assertIn("cro-brief", WF06_V3_PATH.read_text(encoding="utf-8"))
+        self.assertIn("cro-brief", WF04_V3_PATH.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

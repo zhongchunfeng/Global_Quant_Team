@@ -1,0 +1,343 @@
+{
+  "name": "WF-10_L0全球宏观风险同步与快照留档",
+  "nodes": [
+    {
+      "id": "838f8bd4-15a2-473f-a049-8685e8b979e0",
+      "name": "每交易日0630同步L0风险",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "30 6 * * 1-6"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "c8b49b8d-ea10-42ca-9ca5-49d556171b2c",
+      "name": "拉取因果体制历史14d",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        224,
+        0
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "http://host.docker.internal:8703/api/v1/quant-team/regime-history?limit_days=14",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 3000
+    },
+    {
+      "id": "76e66532-ef94-4b9e-830c-c09727c55aa3",
+      "name": "拉取PIT宏观序列14d",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        448,
+        0
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "http://host.docker.internal:8703/api/v1/quant-team/macro-pit?limit_days=14",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "executeOnce": true,
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 3000
+    },
+    {
+      "id": "fc84cbda-9d4c-4dc0-aa61-3ecbb0435be1",
+      "name": "拉取L0风险闸门",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        672,
+        0
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "http://host.docker.internal:8703/api/v1/quant-team/risk-gate",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 20000
+        }
+      },
+      "executeOnce": true,
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 3000
+    },
+    {
+      "id": "07dd06f6-2edf-41c0-ac50-0ff89713f9af",
+      "name": "拉取CRO风控简报",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        896,
+        0
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "http://host.docker.internal:8703/api/v1/quant-team/cro-brief",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 20000
+        }
+      },
+      "executeOnce": true,
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 3000
+    },
+    {
+      "id": "dbfc9306-6fda-4437-939b-24083f09bfd7",
+      "name": "拉取极端禁交易建议",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1120,
+        0
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "http://host.docker.internal:8703/api/v1/quant-team/blackout-advisories",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 20000
+        }
+      },
+      "executeOnce": true,
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 3000
+    },
+    {
+      "id": "bc266598-211a-4472-9a59-d57d9f851f89",
+      "name": "编码Hex防拆参批载荷",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1344,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const regResp = $('拉取因果体制历史14d').first().json || {};\nconst macResp = $('拉取PIT宏观序列14d').first().json || {};\nconst gateResp = $('拉取L0风险闸门').first().json || {};\nconst briefResp = $('拉取CRO风控简报').first().json || {};\nconst boResp = $input.first().json || {};\n\nconst toHex = (obj) => Array.from(\n  new TextEncoder().encode(JSON.stringify(obj)),\n  (b) => b.toString(16).padStart(2, '0')\n).join('');\n\nconst modelVersion = String(regResp.model_version || 'causal_v1');\nconst snapHash = String(gateResp.snapshot_hash || regResp.snapshot_hash || 'unknown');\nconst regimeRows = (regResp.rows || []).map((r) => ({\n  ...r,\n  model_version: modelVersion,\n  snapshot_hash: snapHash,\n}));\nconst macroRows = macResp.rows || [];\nconst blackoutRows = boResp.active_advisories || [];\nconst snapshotObj = {\n  snapshot_hash: snapHash,\n  data_trust_status: String(gateResp.data_trust_status || 'PARTIAL_DEGRADED'),\n  regime: String(gateResp.regime || 'FRAGILE'),\n  composite_stress_score: Number(gateResp.composite_stress_score || 0),\n  stress_slope_5d: Number(gateResp.stress_slope_5d || 0),\n  global_position_scale: Number(gateResp.global_position_scale ?? 1.0),\n  trading_halt_recommended: Boolean(gateResp.trading_halt_recommended),\n  halt_reasons: gateResp.halt_reasons || [],\n  bucket_risk_gates: gateResp.bucket_risk_gates || [],\n  symbol_overrides: gateResp.symbol_overrides || [],\n  cro_brief_md: String(briefResp.summary_markdown || ''),\n  trigger_source: 'wf10_scheduled',\n};\n\nreturn [{\n  json: {\n    regime_hex: toHex(regimeRows),\n    macro_hex: toHex(macroRows),\n    blackout_hex: toHex(blackoutRows),\n    snapshot_hex: toHex(snapshotObj),\n    cro_brief_md: snapshotObj.cro_brief_md,\n    snapshot_hash: snapHash,\n  }\n}];"
+      }
+    },
+    {
+      "id": "e7feac81-d16e-4925-a218-b119d6531fd3",
+      "name": "幂等落库L0历史与只追加快照",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1568,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH reg_src AS (\n  SELECT * FROM jsonb_to_recordset(convert_from(decode($1, 'hex'), 'UTF8')::jsonb) AS t(\n    ref_date DATE, model_version TEXT, release_time TIMESTAMPTZ, regime TEXT,\n    composite_stress_score NUMERIC, stress_slope_5d NUMERIC, global_position_scale NUMERIC,\n    spy_ewma_es_975_pct NUMERIC, vix NUMERIC, vix_term_ratio NUMERIC, skew NUMERIC,\n    move NUMERIC, hy_oas_pct NUMERIC, fed_net_liq_bn NUMERIC, fed_net_liq_4w_chg_pct NUMERIC,\n    absorption_ratio_pct NUMERIC, absorption_ratio_zscore NUMERIC,\n    carry_unwind_score NUMERIC, simm_squeeze_score NUMERIC, bucket_scales JSONB, snapshot_hash TEXT\n  )\n),\nins_reg AS (\n  INSERT INTO global_risk_regime_history (\n    ref_date, model_version, release_time, regime, composite_stress_score,\n    stress_slope_5d, global_position_scale, spy_ewma_es_975_pct,\n    vix, vix_term_ratio, skew, move, hy_oas_pct,\n    fed_net_liq_bn, fed_net_liq_4w_chg_pct,\n    absorption_ratio_pct, absorption_ratio_zscore,\n    carry_unwind_score, simm_squeeze_score, bucket_scales, snapshot_hash\n  )\n  SELECT\n    ref_date, model_version, release_time, regime, composite_stress_score,\n    COALESCE(stress_slope_5d, 0), global_position_scale, spy_ewma_es_975_pct,\n    vix, vix_term_ratio, skew, move, hy_oas_pct,\n    fed_net_liq_bn, fed_net_liq_4w_chg_pct,\n    absorption_ratio_pct, absorption_ratio_zscore,\n    carry_unwind_score, simm_squeeze_score, COALESCE(bucket_scales, '{}'::jsonb), COALESCE(snapshot_hash, '')\n  FROM reg_src\n  ON CONFLICT (ref_date, model_version) DO UPDATE SET\n    release_time = EXCLUDED.release_time,\n    regime = EXCLUDED.regime,\n    composite_stress_score = EXCLUDED.composite_stress_score,\n    stress_slope_5d = EXCLUDED.stress_slope_5d,\n    global_position_scale = EXCLUDED.global_position_scale,\n    bucket_scales = EXCLUDED.bucket_scales,\n    snapshot_hash = EXCLUDED.snapshot_hash,\n    ingested_at = now()\n  RETURNING 1\n),\nmac_src AS (\n  SELECT * FROM jsonb_to_recordset(convert_from(decode($2, 'hex'), 'UTF8')::jsonb) AS m(\n    series_id TEXT, ref_period TEXT, release_time TIMESTAMPTZ,\n    actual NUMERIC, forecast NUMERIC, previous NUMERIC, unit TEXT, source TEXT\n  )\n),\nins_mac AS (\n  INSERT INTO macro_indicators (series_id, ref_period, release_time, actual, forecast, previous, unit, source)\n  SELECT series_id, ref_period, release_time, actual, forecast, previous, unit, source FROM mac_src\n  ON CONFLICT (series_id, ref_period, release_time) DO UPDATE SET\n    actual = EXCLUDED.actual, previous = EXCLUDED.previous, ingested_at = now()\n  RETURNING 1\n),\nbo_src AS (\n  SELECT * FROM jsonb_to_recordset(convert_from(decode($3, 'hex'), 'UTF8')::jsonb) AS b(\n    event_id TEXT, symbol TEXT, event_name TEXT, impact TEXT,\n    start_ts TIMESTAMPTZ, end_ts TIMESTAMPTZ, source_agent TEXT\n  )\n),\nins_bo AS (\n  INSERT INTO blackout_events (event_id, symbol, event_name, impact, start_ts, end_ts, source_agent)\n  SELECT event_id, symbol, event_name, impact, start_ts, end_ts, source_agent FROM bo_src\n  ON CONFLICT (event_id) DO NOTHING\n  RETURNING 1\n),\nprev_snap AS (\n  SELECT regime AS prev_regime FROM global_risk_snapshot_log ORDER BY observed_at DESC, id DESC LIMIT 1\n),\nsnap_src AS (\n  SELECT * FROM jsonb_to_record(convert_from(decode($4, 'hex'), 'UTF8')::jsonb) AS s(\n    snapshot_hash TEXT, data_trust_status TEXT, regime TEXT,\n    composite_stress_score NUMERIC, stress_slope_5d NUMERIC, global_position_scale NUMERIC,\n    trading_halt_recommended BOOLEAN, halt_reasons JSONB,\n    bucket_risk_gates JSONB, symbol_overrides JSONB, cro_brief_md TEXT, trigger_source TEXT\n  )\n),\nins_snap AS (\n  INSERT INTO global_risk_snapshot_log (\n    snapshot_hash, data_trust_status, regime, prev_regime, regime_changed,\n    composite_stress_score, stress_slope_5d, global_position_scale,\n    trading_halt_recommended, halt_reasons, bucket_risk_gates, symbol_overrides,\n    cro_brief_md, trigger_source\n  )\n  SELECT\n    s.snapshot_hash, s.data_trust_status, s.regime,\n    (SELECT prev_regime FROM prev_snap),\n    CASE WHEN (SELECT prev_regime FROM prev_snap) IS NOT NULL AND (SELECT prev_regime FROM prev_snap) <> s.regime THEN true ELSE false END,\n    s.composite_stress_score, s.stress_slope_5d, s.global_position_scale,\n    s.trading_halt_recommended, s.halt_reasons, s.bucket_risk_gates, s.symbol_overrides,\n    s.cro_brief_md, s.trigger_source\n  FROM snap_src s\n  RETURNING id, snapshot_hash, regime, prev_regime, regime_changed, composite_stress_score, global_position_scale, trading_halt_recommended\n)\nSELECT\n  (SELECT count(*) FROM ins_reg) AS regime_rows_written,\n  (SELECT count(*) FROM ins_mac) AS macro_rows_written,\n  (SELECT count(*) FROM ins_bo) AS blackout_rows_written,\n  s.id AS snapshot_log_id,\n  s.snapshot_hash,\n  s.regime,\n  s.prev_regime,\n  s.regime_changed,\n  s.composite_stress_score,\n  s.global_position_scale,\n  s.trading_halt_recommended\nFROM ins_snap s;",
+        "options": {
+          "queryReplacement": "={{ $json.regime_hex }},={{ $json.macro_hex }},={{ $json.blackout_hex }},={{ $json.snapshot_hex }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "Fx9kGIsIzX41SXx1",
+          "name": "Postgres (quant_ops)"
+        }
+      }
+    },
+    {
+      "id": "7cba46ad-629c-434e-a90a-1b40bf527a43",
+      "name": "高危或体制跳变则告警",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1792,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "combinator": "or",
+          "conditions": [
+            {
+              "id": "cond-changed",
+              "leftValue": "={{ Boolean($json.regime_changed) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            },
+            {
+              "id": "cond-stress",
+              "leftValue": "={{ [\"STRESS\", \"CRISIS\"].includes(String($json.regime || \"\")) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "324796a7-c60a-4a93-9dfd-420379f50092",
+      "name": "推送飞书L0体制预警",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2016,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://open.feishu.cn/open-apis/bot/v2/hook/REPLACE_WITH_YOUR_FEISHU_WEBHOOK",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ msg_type: \"text\", content: { text: \"🌐 [WF-10 L0 全球风险体制预警] Regime: \" + ($json.prev_regime || \"INIT\") + \" -> \" + $json.regime + \" (压力分 \" + $json.composite_stress_score + \"/100, 全局仓位乘数 \" + $json.global_position_scale + \"x, Snapshot #\" + $json.snapshot_hash + \")\\n\\n\" + ($(\"编码Hex防拆参批载荷\").first().json.cro_brief_md || \"\") } }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      }
+    }
+  ],
+  "connections": {
+    "每交易日0630同步L0风险": {
+      "main": [
+        [
+          {
+            "node": "拉取因果体制历史14d",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "拉取因果体制历史14d": {
+      "main": [
+        [
+          {
+            "node": "拉取PIT宏观序列14d",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "拉取PIT宏观序列14d": {
+      "main": [
+        [
+          {
+            "node": "拉取L0风险闸门",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "拉取L0风险闸门": {
+      "main": [
+        [
+          {
+            "node": "拉取CRO风控简报",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "拉取CRO风控简报": {
+      "main": [
+        [
+          {
+            "node": "拉取极端禁交易建议",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "拉取极端禁交易建议": {
+      "main": [
+        [
+          {
+            "node": "编码Hex防拆参批载荷",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "编码Hex防拆参批载荷": {
+      "main": [
+        [
+          {
+            "node": "幂等落库L0历史与只追加快照",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "幂等落库L0历史与只追加快照": {
+      "main": [
+        [
+          {
+            "node": "高危或体制跳变则告警",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "高危或体制跳变则告警": {
+      "main": [
+        [
+          {
+            "node": "推送飞书L0体制预警",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "availableInMCP": true
+  }
+}

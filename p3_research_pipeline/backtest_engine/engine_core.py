@@ -27,7 +27,93 @@ import sys
 from datetime import datetime, timezone
 from typing import Any
 
-from strategy_sdk import Bar, BaseStrategy, Signal, SymbolSpec
+from strategy_sdk import Bar, BaseStrategy, GlobalRiskState, Signal, SymbolSpec
+
+VALID_L0_MODES = {"off", "scale_only", "scale_and_halt_crisis", "halt_stress_and_crisis"}
+
+
+def _asset_class_to_bucket(asset_class: str) -> str:
+    ac = (asset_class or "").strip().upper()
+    if ac in ("METAL", "ENERGY", "COMMODITY"):
+        return "COMMODITY"
+    if ac in ("INDEX", "EQUITY", "US_EQUITY"):
+        return "US_EQUITY"
+    if ac == "GLOBAL_EQUITY":
+        return "GLOBAL_EQUITY"
+    if ac in ("RATES", "US_RATES", "BOND"):
+        return "US_RATES"
+    if ac in ("CREDIT", "GLOBAL_CREDIT"):
+        return "GLOBAL_CREDIT"
+    if ac == "FX":
+        return "FX"
+    return "US_EQUITY"
+
+
+def _build_risk_timeline(
+    raw_rows: list[dict[str, Any]] | None,
+    asset_class: str,
+) -> list[GlobalRiskState]:
+    if not raw_rows:
+        return []
+    bucket_key = _asset_class_to_bucket(asset_class)
+    parsed: list[GlobalRiskState] = []
+    for r in raw_rows:
+        rel_ts = int(r["release_time"])
+        g_scale = float(r.get("global_position_scale", 1.0))
+        b_scales = r.get("bucket_scales") or {}
+        if isinstance(b_scales, dict) and bucket_key in b_scales:
+            b_scale = float(b_scales[bucket_key])
+        else:
+            b_scale = g_scale
+        parsed.append(
+            GlobalRiskState(
+                ref_date=str(r.get("ref_date", "")),
+                release_time=rel_ts,
+                regime=r.get("regime", "NORMAL"),
+                composite_stress_score=float(r.get("composite_stress_score", 0.0)),
+                stress_slope_5d=float(r.get("stress_slope_5d", 0.0)),
+                global_position_scale=g_scale,
+                bucket_scale=b_scale,
+                spy_ewma_es_975_pct=float(r["spy_ewma_es_975_pct"]) if r.get("spy_ewma_es_975_pct") is not None else None,
+                vix=float(r["vix"]) if r.get("vix") is not None else None,
+                vix_term_ratio=float(r["vix_term_ratio"]) if r.get("vix_term_ratio") is not None else None,
+                skew=float(r["skew"]) if r.get("skew") is not None else None,
+                move=float(r["move"]) if r.get("move") is not None else None,
+                hy_oas_pct=float(r["hy_oas_pct"]) if r.get("hy_oas_pct") is not None else None,
+                fed_net_liq_bn=float(r["fed_net_liq_bn"]) if r.get("fed_net_liq_bn") is not None else None,
+                fed_net_liq_4w_chg_pct=float(r["fed_net_liq_4w_chg_pct"]) if r.get("fed_net_liq_4w_chg_pct") is not None else None,
+                absorption_ratio_pct=float(r["absorption_ratio_pct"]) if r.get("absorption_ratio_pct") is not None else None,
+                absorption_ratio_zscore=float(r["absorption_ratio_zscore"]) if r.get("absorption_ratio_zscore") is not None else None,
+                carry_unwind_score=float(r["carry_unwind_score"]) if r.get("carry_unwind_score") is not None else None,
+                simm_squeeze_score=float(r["simm_squeeze_score"]) if r.get("simm_squeeze_score") is not None else None,
+            )
+        )
+    parsed.sort(key=lambda x: x.release_time)
+    return parsed
+
+
+def _apply_l0_gate_to_risk_fraction(
+    base_risk_fraction: float,
+    risk_state: GlobalRiskState | None,
+    mode: str,
+) -> tuple[float, bool]:
+    """返回 (调整后 risk_fraction, 是否被 L0 拦截禁开新仓)。"""
+    if mode == "off" or risk_state is None:
+        return base_risk_fraction, False
+    effective_scale = min(risk_state.global_position_scale, risk_state.bucket_scale)
+    if mode == "scale_only":
+        if effective_scale <= 0.0:
+            return 0.0, True
+        return base_risk_fraction * effective_scale, False
+    if mode == "scale_and_halt_crisis":
+        if risk_state.regime == "CRISIS" or effective_scale <= 0.0:
+            return 0.0, True
+        return base_risk_fraction * effective_scale, False
+    if mode == "halt_stress_and_crisis":
+        if risk_state.regime in ("STRESS", "CRISIS") or effective_scale <= 0.0:
+            return 0.0, True
+        return base_risk_fraction * effective_scale, False
+    return base_risk_fraction, False
 
 
 def _norm_cdf(x: float) -> float:
@@ -116,12 +202,21 @@ def _calc_lots(equity: float, risk_fraction: float, sl_points: float, spec: Symb
 
 
 def run_backtest(payload: dict[str, Any]) -> dict[str, Any]:
-    spec = SymbolSpec(**payload["spec"])
+    spec_dict = dict(payload["spec"])
+    spec_dict.setdefault("asset_class", "METAL")
+    spec = SymbolSpec(**spec_dict)
     bars = [Bar(**b) for b in payload["bars"]]
     strategy = _load_strategy(payload["strategy_file"], payload.get("params", {}))
     initial_equity = float(payload.get("initial_equity", 10000.0))
     n_trials = int(payload.get("n_trials", 1))
     min_trades = int(payload.get("min_trades", 15))
+    l0_mode = str(payload.get("l0_risk_gate_mode", "off") or "off").strip().lower()
+    if l0_mode not in VALID_L0_MODES:
+        raise ValueError(f"非法的 l0_risk_gate_mode: {l0_mode}")
+
+    risk_timeline = _build_risk_timeline(payload.get("risk_history"), spec.asset_class)
+    risk_ptr = 0
+    visible_risk_list: list[GlobalRiskState] = []
 
     if len(bars) < 30:
         raise ValueError(f"K 线样本过少 ({len(bars)} 根)，至少需要 30 根")
@@ -135,12 +230,16 @@ def run_backtest(payload: dict[str, Any]) -> dict[str, Any]:
     gross_pnl_total = 0.0
     cost_total_usd = 0.0
     rejected_signals = 0
+    l0_filtered_signals = 0
+    bars_with_risk = 0
 
     # 当前持仓结构
     pos: dict[str, Any] | None = None
     pending_signal: Signal | None = None
     trades: list[dict[str, Any]] = []
     daily_equity: dict[str, float] = {}
+    daily_regime: dict[str, str] = {}
+    regime_bar_counts: dict[str, int] = {k: 0 for k in ("NORMAL", "FRAGILE", "STRESS", "CRISIS", "UNKNOWN")}
 
     def close_position(exit_price_raw: float, exit_time: int, reason: str, spread_pts: int) -> None:
         nonlocal pos, equity, gross_pnl_total, cost_total_usd
@@ -175,10 +274,21 @@ def run_backtest(payload: dict[str, Any]) -> dict[str, Any]:
             "net_usd": round(net_usd, 2),
             "cost_usd": round(cost_usd, 2),
             "reason": reason,
+            "entry_regime": pos.get("entry_regime", "UNKNOWN"),
         })
         pos = None
 
     for idx, bar in enumerate(bars):
+        # 0. 严格因果推进 PIT 风险状态指针（仅纳入 release_time <= bar.time 的历史记录）
+        while risk_ptr < len(risk_timeline) and risk_timeline[risk_ptr].release_time <= bar.time:
+            visible_risk_list.append(risk_timeline[risk_ptr])
+            risk_ptr += 1
+        cur_risk: GlobalRiskState | None = visible_risk_list[-1] if visible_risk_list else None
+        cur_regime = cur_risk.regime if cur_risk is not None else "UNKNOWN"
+        regime_bar_counts[cur_regime] = regime_bar_counts.get(cur_regime, 0) + 1
+        if cur_risk is not None:
+            bars_with_risk += 1
+
         # 1. T+1 开盘撮合上一根收盘后产生的信号
         if pending_signal is not None:
             sig = pending_signal
@@ -189,10 +299,15 @@ def run_backtest(payload: dict[str, Any]) -> dict[str, Any]:
                 if pos is not None and pos["direction"] != sig.direction:
                     close_position(bar.open, bar.time, "reverse", bar.spread)
                 if pos is None:
-                    if sig.stop_loss_points <= 0 or sig.stop_loss_points < spec.trade_stops_level:
+                    eff_risk_frac, l0_blocked = _apply_l0_gate_to_risk_fraction(
+                        sig.risk_fraction, cur_risk, l0_mode
+                    )
+                    if l0_blocked:
+                        l0_filtered_signals += 1
+                    elif sig.stop_loss_points <= 0 or sig.stop_loss_points < spec.trade_stops_level:
                         rejected_signals += 1
                     else:
-                        lots = _calc_lots(equity, sig.risk_fraction, sig.stop_loss_points, spec)
+                        lots = _calc_lots(equity, eff_risk_frac, sig.stop_loss_points, spec)
                         if lots <= 0:
                             rejected_signals += 1
                         else:
@@ -213,6 +328,7 @@ def run_backtest(payload: dict[str, Any]) -> dict[str, Any]:
                                 "entry_time": bar.time,
                                 "sl": sl_price,
                                 "tp": tp_price,
+                                "entry_regime": cur_regime,
                             }
 
         # 2. 盘中 SL / TP 保守检查（先止损后止盈）
@@ -240,9 +356,12 @@ def run_backtest(payload: dict[str, Any]) -> dict[str, Any]:
 
         day_key = datetime.fromtimestamp(bar.time, tz=timezone.utc).strftime("%Y-%m-%d")
         daily_equity[day_key] = mtm_equity
+        daily_regime[day_key] = cur_regime
 
-        # 4. 收盘后调用策略（只传入截至当前 idx 的历史切片，物理断绝未来柱）
+        # 4. 收盘后调用策略（只传入截至当前 idx 的历史切片 + 仅 release_time <= bar.time 的只读风险快照）
         if idx < len(bars) - 1:
+            strategy.risk_state = cur_risk
+            strategy.risk_history = tuple(visible_risk_list)
             sig = strategy.on_bar(bars[: idx + 1], spec)
             if sig is not None:
                 pending_signal = sig
@@ -255,10 +374,14 @@ def run_backtest(payload: dict[str, Any]) -> dict[str, Any]:
 
     sorted_days = sorted(daily_equity)
     daily_rets: list[float] = []
+    regime_daily_rets: dict[str, list[float]] = {k: [] for k in ("NORMAL", "FRAGILE", "STRESS", "CRISIS", "UNKNOWN")}
     prev_eq = initial_equity
     for d in sorted_days:
         cur_eq = daily_equity[d]
-        daily_rets.append((cur_eq - prev_eq) / prev_eq if prev_eq > 0 else 0.0)
+        d_ret = (cur_eq - prev_eq) / prev_eq if prev_eq > 0 else 0.0
+        daily_rets.append(d_ret)
+        reg_d = daily_regime.get(d, "UNKNOWN")
+        regime_daily_rets.setdefault(reg_d, []).append(d_ret)
         prev_eq = cur_eq
 
     sharpe_daily = 0.0
@@ -269,15 +392,43 @@ def run_backtest(payload: dict[str, Any]) -> dict[str, Any]:
             sharpe_daily = statistics.mean(daily_rets) / std_d
             sharpe_annual = sharpe_daily * math.sqrt(252.0)
 
+    # 分体制绩效归因表
+    regime_breakdown: dict[str, dict[str, Any]] = {}
+    for reg_name in ("NORMAL", "FRAGILE", "STRESS", "CRISIS", "UNKNOWN"):
+        r_trades = [t for t in trades if t.get("entry_regime") == reg_name]
+        r_rets = regime_daily_rets.get(reg_name, [])
+        if regime_bar_counts.get(reg_name, 0) == 0 and not r_trades:
+            continue
+        r_wins = sum(1 for t in r_trades if t["net_usd"] > 0)
+        r_net = round(sum(t["net_usd"] for t in r_trades), 2)
+        r_sharpe = 0.0
+        if len(r_rets) >= 5:
+            r_std = statistics.stdev(r_rets)
+            if r_std > 1e-12:
+                r_sharpe = round((statistics.mean(r_rets) / r_std) * math.sqrt(252.0), 3)
+        regime_breakdown[reg_name] = {
+            "bars_count": regime_bar_counts.get(reg_name, 0),
+            "days_count": len(r_rets),
+            "trades_count": len(r_trades),
+            "win_rate": round(r_wins / len(r_trades), 4) if r_trades else 0.0,
+            "net_profit_usd": r_net,
+            "sharpe_annual": r_sharpe,
+        }
+
     wins = sum(1 for t in trades if t["net_usd"] > 0)
     trades_count = len(trades)
     win_rate = (wins / trades_count) if trades_count > 0 else 0.0
     net_profit = equity - initial_equity
     net_return_pct = (net_profit / initial_equity) * 100.0
     cost_drag_ratio = (cost_total_usd / gross_pnl_total) if gross_pnl_total > 0 else None
+    risk_coverage_pct = round((bars_with_risk / len(bars)) * 100.0, 2) if bars else 0.0
 
     return {
         "symbol": spec.symbol,
+        "asset_class": spec.asset_class,
+        "l0_risk_gate_mode": l0_mode,
+        "risk_coverage_pct": risk_coverage_pct,
+        "l0_filtered_signals": l0_filtered_signals,
         "bars_count": len(bars),
         "start_ts": bars[0].time,
         "end_ts": bars[-1].time,
@@ -295,6 +446,7 @@ def run_backtest(payload: dict[str, Any]) -> dict[str, Any]:
         "win_rate": round(win_rate, 4),
         "rejected_signals": rejected_signals,
         "min_trades_met": trades_count >= min_trades,
+        "regime_breakdown": regime_breakdown,
     }
 
 

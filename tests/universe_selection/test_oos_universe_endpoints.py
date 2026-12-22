@@ -1,4 +1,4 @@
-"""Task 3 TDD 测试：NUC :8702 选标目录缓存、70% IS 强制截断、OpenBB 静默降级与 WF-10 提案代理。"""
+"""Task 3 TDD 测试：NUC :8702 选标目录缓存、70% IS 强制截断、OpenBB 静默降级与 WF-11 提案代理。"""
 
 from __future__ import annotations
 
@@ -208,7 +208,65 @@ class TestOosUniverseEndpoints(unittest.TestCase):
 
         self.assertEqual(code, 200)
         self.assertTrue(body["ok"])
-        self.assertEqual(captured_urls, ["http://127.0.0.1:5678/webhook/wf10/universe-propose"])
+        self.assertEqual(captured_urls, ["http://127.0.0.1:5678/webhook/wf11/universe-propose"])
+
+    def test_forward_universe_proposal_legacy_wf10_env_sends_both_headers_and_warns(self) -> None:
+        old_env = dict(os.environ)
+        old_path = list(sys.path)
+        try:
+            sys.path.insert(0, str(BACKTEST_DIR))
+            os.environ.pop("N8N_WF11_UNIVERSE_URL", None)
+            os.environ.pop("WF11_WEBHOOK_TOKEN", None)
+            os.environ.update(
+                {
+                    "BACKTEST_LOG_DIR": self._tmpdir.name,
+                    "BACKTEST_AUTH_TOKEN": "bt_test_token_1234567890",
+                    "N8N_WF10_UNIVERSE_URL": "http://127.0.0.1:5678/webhook/wf10/universe-propose",
+                    "WF10_WEBHOOK_TOKEN": "legacy_wf10_token_123456",
+                }
+            )
+            spec = importlib.util.spec_from_file_location(
+                "test_oos_legacy_wf10_mod",
+                BACKTEST_DIR / "oos_backtest_service.py",
+            )
+            assert spec and spec.loader
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules["test_oos_legacy_wf10_mod"] = mod
+            spec.loader.exec_module(mod)
+
+            captured_headers: list[dict[str, str]] = []
+            warn_messages: list[str] = []
+
+            def _fake_urlopen(req: object, timeout: int = 30) -> _FakeHTTPResponse:
+                captured_headers.append({k.lower(): v for k, v in getattr(req, "header_items")()})
+                return _FakeHTTPResponse(200, b'{"ok": true}')
+
+            def _fake_warn(msg: str, *args: object) -> None:
+                warn_messages.append(msg % args if args else msg)
+
+            payload = {
+                "proposal_id": "univ_20261222_legacy",
+                "action_type": "onboard",
+                "proposed_symbols": [{"symbol": "EURUSD-ECN", "action": "onboard"}],
+            }
+            with (
+                mock.patch.object(mod.urllib.request, "urlopen", side_effect=_fake_urlopen),
+                mock.patch.object(mod.logger, "warning", side_effect=_fake_warn),
+            ):
+                code, body = mod.forward_universe_proposal(payload)
+
+            self.assertEqual(code, 200)
+            self.assertTrue(body["ok"])
+            self.assertEqual(captured_headers[0].get("x-wf11-token"), "legacy_wf10_token_123456")
+            self.assertEqual(captured_headers[0].get("x-wf10-token"), "legacy_wf10_token_123456")
+            self.assertTrue(
+                any("wf11_legacy_env_fallback" in m for m in warn_messages),
+                "回退使用旧 WF-10 环境变量时必须输出迁移告警日志",
+            )
+        finally:
+            os.environ.clear()
+            os.environ.update(old_env)
+            sys.path[:] = old_path
 
 
 if __name__ == "__main__":

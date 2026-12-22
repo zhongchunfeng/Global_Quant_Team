@@ -8,8 +8,10 @@
 
 import asyncio
 import base64
+import csv
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
@@ -26,7 +28,16 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from config import HERMES_AGENTS, Settings, get_settings
-from db_client import enqueue_wf09_job, fetch_active_symbols, fetch_n8n_and_strategies, fetch_overview_daily, record_ops_audit_log
+from db_client import (
+    enqueue_wf09_job,
+    fetch_active_symbols,
+    fetch_l0_db_summary,
+    fetch_l0_regime_history,
+    fetch_l0_snapshot_logs,
+    fetch_n8n_and_strategies,
+    fetch_overview_daily,
+    record_ops_audit_log,
+)
 from job_runner import JobManager, redact_line
 
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,80}$")
@@ -99,6 +110,72 @@ class HkHealReq(BaseModel):
     symbols: str = Field(default="", max_length=256)
     force: bool = False
     reason: str = Field(default="web_console_manual_heal", max_length=64)
+
+
+class FrmSyncReq(BaseModel):
+    mode: Literal["incremental", "backfill"] = "incremental"
+    days: int = Field(default=0, ge=0, le=2500)
+
+
+class MacLlmSwitchReq(BaseModel):
+    role: Literal["all", "researcher", "constructor", "quantdev"] = "all"
+    preset: str = Field(default="", max_length=48)
+    provider: Literal["google-ai-ultra", "gemini", "openai-api", "deepseek"] = "google-ai-ultra"
+    model: str = Field(default="gemini-4-neon", max_length=64)
+    reasoning_effort: Literal["low", "medium", "high", "xhigh"] = "high"
+    restart: bool = True
+
+
+MAC_LLM_PRESETS: dict[str, dict[str, str]] = {
+    "gemini-neon-high": {
+        "label": "Gemini 4 Neon (High · 推荐)",
+        "provider": "google-ai-ultra",
+        "model": "gemini-4-neon",
+        "reasoning_effort": "high",
+    },
+    "gemini-neon-xhigh": {
+        "label": "Gemini 4 Neon (XHigh · 深度推理)",
+        "provider": "google-ai-ultra",
+        "model": "gemini-4-neon",
+        "reasoning_effort": "xhigh",
+    },
+    "gemini-carbon-high": {
+        "label": "Gemini 4 Carbon (High)",
+        "provider": "google-ai-ultra",
+        "model": "gemini-4-carbon",
+        "reasoning_effort": "high",
+    },
+    "gemini-hydrogen-high": {
+        "label": "Gemini 4 Hydrogen (High)",
+        "provider": "google-ai-ultra",
+        "model": "gemini-4-hydrogen",
+        "reasoning_effort": "high",
+    },
+    "gemini-api-neon-high": {
+        "label": "Gemini 4 Neon (High · API Key)",
+        "provider": "gemini",
+        "model": "gemini-4-neon",
+        "reasoning_effort": "high",
+    },
+    "omlx-qwen4": {
+        "label": "本地 oMLX · Qwen4-35B-A3B-4bit",
+        "provider": "openai-api",
+        "model": "Qwen4-35B-A3B-4bit",
+        "reasoning_effort": "medium",
+    },
+}
+
+ALLOWED_MAC_MODELS = {
+    "gemini-4-neon",
+    "gemini-4-carbon",
+    "gemini-4-hydrogen",
+    "gemini-4-argon",
+    "gemini-3.8-flash",
+    "Qwen4-35B-A3B-4bit",
+    "Gemma4-26b-a4b",
+    "deepseek-chat",
+    "deepseek-reasoner",
+}
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -188,13 +265,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"ok": True}
 
     @app.get("/api/auth/me")
-    def auth_me(user: str = Depends(require_auth)) -> dict[str, Any]:
+    def auth_me(request: Request) -> dict[str, Any]:
+        cookie = request.cookies.get("quant_console_session", "")
+        user = _verify_session_token(cookie) if cookie else None
+        if not user:
+            auth = request.headers.get("Authorization", "")
+            if auth.startswith("Basic "):
+                try:
+                    raw = base64.b64decode(auth[6:]).decode("utf-8")
+                    u, p = raw.split(":", 1)
+                    if hmac.compare_digest(u, cfg.console_user) and hmac.compare_digest(p, cfg.console_password):
+                        user = u
+                except Exception:
+                    user = None
+        if not user:
+            return {"authenticated": False}
         return {
             "authenticated": True,
             "user": user,
             "n8n_public_url": cfg.n8n_public_url,
             "n8n_lan_url": cfg.n8n_lan_url,
         }
+
+    @app.get("/favicon.ico", include_in_schema=False)
+    def favicon() -> Response:
+        return Response(status_code=204)
 
     # ---- V3 首页今日资讯与总览 ----
     @app.get("/api/overview/daily")
@@ -230,11 +325,84 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         return await asyncio.to_thread(_do)
 
+    async def _http_json(
+        url: str,
+        method: str = "GET",
+        headers: dict[str, str] | None = None,
+        payload: dict[str, Any] | None = None,
+        timeout: float = 5.0,
+    ) -> tuple[bool, int, Any]:
+        def _do() -> tuple[bool, int, Any]:
+            req_headers = {"Accept": "application/json", **(headers or {})}
+            data = None
+            if payload is not None:
+                req_headers["Content-Type"] = "application/json"
+                data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    raw = resp.read().decode("utf-8", errors="replace")
+                    return True, resp.status, json.loads(raw) if raw else {}
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read().decode("utf-8", errors="replace")[:300]
+                return False, exc.code, err_body
+            except Exception as exc:
+                return False, 0, redact_line(str(exc))
+
+        return await asyncio.to_thread(_do)
+
+    # 内存记住通过控制台最近确认过的 Mac 3 席模型（当 Mac :8650 离线时仍能展示最新基准）
+    mac_model_fallback: dict[str, dict[str, str]] = {
+        r: {
+            "role": r,
+            "provider": "google-ai-ultra",
+            "model": "gemini-4-neon",
+            "reasoning_effort": "high",
+        }
+        for r in ("researcher", "constructor", "quantdev")
+    }
+
+    async def _fetch_mac_llm_status() -> dict[str, Any]:
+        headers = {"Authorization": f"Bearer {cfg.mac_llm_admin_token}"} if cfg.mac_llm_admin_token else {}
+        ok, code, data = await _http_json(f"{cfg.mac_llm_admin_url}/models/status", headers=headers, timeout=2.5)
+        if ok and isinstance(data, dict) and isinstance(data.get("roles"), dict):
+            for r, info in data["roles"].items():
+                if r in mac_model_fallback and isinstance(info, dict):
+                    mac_model_fallback[r] = {
+                        "role": r,
+                        "provider": str(info.get("provider", "google-ai-ultra")),
+                        "model": str(info.get("model", "gemini-4-neon")),
+                        "reasoning_effort": str(info.get("reasoning_effort", "high")),
+                    }
+            return {
+                "admin_online": True,
+                "admin_url": cfg.mac_llm_admin_url,
+                "roles": mac_model_fallback,
+                "presets": MAC_LLM_PRESETS,
+                "allowed_models": sorted(ALLOWED_MAC_MODELS),
+                "note": "已连接 Mac 白名单模型切换桥 (:8650)",
+            }
+        return {
+            "admin_online": False,
+            "admin_url": cfg.mac_llm_admin_url,
+            "roles": mac_model_fallback,
+            "presets": MAC_LLM_PRESETS,
+            "allowed_models": sorted(ALLOWED_MAC_MODELS),
+            "note": f"Mac 受控切换桥 (:8650) 未在线或未配置 Token (HTTP {code})；可在界面修改预设并复制本机一键命令，或启动 mac_llm_admin_agent.py 实现在线生效。",
+        }
+
     @app.get("/api/hermes/health")
     async def api_hermes_health(user: str = Depends(require_auth)) -> dict[str, Any]:
+        mac_llm_state = await _fetch_mac_llm_status()
+        mac_roles_map = mac_llm_state.get("roles") or {}
+
         async def _check_agent(spec: Any) -> dict[str, Any]:
             host = os.environ.get(spec.host_env, spec.default_host).strip()
             ok, ms, msg = await _probe_http(f"http://{host}:{spec.port}/health")
+            model_display = spec.model_id
+            if spec.node == "MAC" and spec.name in mac_roles_map:
+                rm = mac_roles_map[spec.name]
+                model_display = f"{rm.get('model', spec.model_id)} ({rm.get('reasoning_effort', 'high')})"
             return {
                 "name": spec.name,
                 "node": spec.node,
@@ -242,23 +410,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "port": spec.port,
                 "role_cn": spec.role_cn,
                 "defense_line": spec.defense_line,
-                "model_id": spec.model_id,
+                "model_id": model_display,
                 "online": ok,
                 "latency_ms": ms,
                 "detail": msg,
             }
 
-        agent_results, relay_res, backtest_res, hk_res = await asyncio.gather(
+        agent_results, relay_res, backtest_res, hk_res, frm_res = await asyncio.gather(
             asyncio.gather(*[_check_agent(s) for s in HERMES_AGENTS]),
             _probe_http(f"{cfg.relay_url}/health"),
             _probe_http(f"{cfg.backtest_url}/health"),
             _probe_http(f"{cfg.hk_bridge_url}/health"),
+            _probe_http(f"{cfg.frm_bridge_url}/api/v1/health"),
         )
         online_count = sum(1 for a in agent_results if a["online"])
         mac_online = sum(1 for a in agent_results if a["node"] == "MAC" and a["online"])
         nuc_online = sum(1 for a in agent_results if a["node"] == "NUC" and a["online"])
         return {
             "agents": list(agent_results),
+            "mac_llm": mac_llm_state,
             "summary": {
                 "total": len(agent_results),
                 "online": online_count,
@@ -271,16 +441,245 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "relay": {"online": relay_res[0], "latency_ms": relay_res[1], "detail": relay_res[2]},
                 "backtest": {"online": backtest_res[0], "latency_ms": backtest_res[1], "detail": backtest_res[2]},
                 "hk_bridge": {"online": hk_res[0], "latency_ms": hk_res[1], "detail": hk_res[2]},
+                "frm_bridge": {"online": frm_res[0], "latency_ms": frm_res[1], "detail": frm_res[2]},
             },
         }
 
-    # ---- n8n 编排拓扑与工作流状态 ----
+    @app.get("/api/mac/llm/config")
+    async def api_mac_llm_config(user: str = Depends(require_auth)) -> dict[str, Any]:
+        return await _fetch_mac_llm_status()
+
+    @app.post("/api/mac/llm/switch")
+    async def api_mac_llm_switch(body: MacLlmSwitchReq, user: str = Depends(require_auth)) -> dict[str, Any]:
+        if body.preset:
+            if body.preset not in MAC_LLM_PRESETS:
+                raise HTTPException(status_code=400, detail=f"不支持的预设: {body.preset}")
+            p = MAC_LLM_PRESETS[body.preset]
+            provider, model, effort = p["provider"], p["model"], p["reasoning_effort"]
+            cli_cmd = f"./p0_setup/05_switch_mac_hermes_llm.sh --role {body.role} --preset {body.preset}"
+        else:
+            if body.model not in ALLOWED_MAC_MODELS:
+                raise HTTPException(status_code=400, detail=f"模型不在白名单内: {body.model}")
+            provider, model, effort = body.provider, body.model, body.reasoning_effort
+            base_map = {
+                "google-ai-ultra": "https://generativelanguage.googleapis.com/v1beta",
+                "gemini": "https://generativelanguage.googleapis.com/v1beta",
+                "openai-api": "http://127.0.0.1:8888/v1",
+                "deepseek": "https://api.deepseek.com/v1",
+            }
+            cli_cmd = (
+                f"./p0_setup/05_switch_mac_hermes_llm.sh --role {body.role} --preset custom "
+                f"--provider {provider} --model {model} --base-url {base_map[provider]} --effort {effort}"
+            )
+
+        target_roles = ("researcher", "constructor", "quantdev") if body.role == "all" else (body.role,)
+        headers = {"Authorization": f"Bearer {cfg.mac_llm_admin_token}"} if cfg.mac_llm_admin_token else {}
+        req_payload = {
+            "role": body.role,
+            "preset": body.preset,
+            "provider": provider,
+            "model": model,
+            "reasoning_effort": effort,
+            "restart": body.restart,
+        }
+        ok, code, data = await _http_json(
+            f"{cfg.mac_llm_admin_url}/models/switch",
+            method="POST",
+            headers=headers,
+            payload=req_payload,
+            timeout=35.0,
+        )
+
+        if ok and isinstance(data, dict):
+            for r in target_roles:
+                mac_model_fallback[r] = {
+                    "role": r,
+                    "provider": provider,
+                    "model": model,
+                    "reasoning_effort": effort,
+                }
+            try:
+                await asyncio.to_thread(
+                    record_ops_audit_log,
+                    cfg,
+                    user,
+                    "MAC_LLM_MODEL_SWITCHED",
+                    {"role": body.role, "provider": provider, "model": model, "reasoning_effort": effort, "applied_remote": True},
+                )
+            except Exception:
+                pass
+            return {
+                "ok": True,
+                "applied_remote": True,
+                "updated": data.get("updated", []),
+                "roles": mac_model_fallback,
+                "cli_command": cli_cmd,
+                "message": f"已通过 Mac 受控切换桥完成 {body.role} -> {model} ({effort}) 并重启生效。",
+            }
+
+        # 优雅降级：记录目标配置并返回一键 CLI 命令
+        for r in target_roles:
+            mac_model_fallback[r] = {
+                "role": r,
+                "provider": provider,
+                "model": model,
+                "reasoning_effort": effort,
+            }
+        try:
+            await asyncio.to_thread(
+                record_ops_audit_log,
+                cfg,
+                user,
+                "MAC_LLM_MODEL_SWITCH_REQUESTED",
+                {"role": body.role, "provider": provider, "model": model, "reasoning_effort": effort, "applied_remote": False, "http_code": code},
+            )
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "applied_remote": False,
+            "http_code": code,
+            "roles": mac_model_fallback,
+            "cli_command": cli_cmd,
+            "message": f"Mac 受控切换桥 (:8650) 当前离线或未配 Token（HTTP {code}）。已更新控制台基准，请在 Mac 终端执行下方命令立即切换，或启动 mac_llm_admin_agent.py。",
+        }
+
+    # ---- P3.6 L0 全球宏观风险状态与历史记录查看区 ----
+    @app.get("/api/l0/summary")
+    async def api_l0_summary(user: str = Depends(require_auth)) -> dict[str, Any]:
+        headers = {"X-FRM-Service-Token": cfg.frm_service_token} if cfg.frm_service_token else {}
+        (live_ok, live_code, live_data), db_sum = await asyncio.gather(
+            _http_json(f"{cfg.frm_bridge_url}/api/v1/quant-team/risk-gate", headers=headers, timeout=5.0),
+            asyncio.to_thread(fetch_l0_db_summary, cfg),
+        )
+        live_gate = live_data if (live_ok and isinstance(live_data, dict) and live_data.get("regime")) else None
+        fallback_snap = db_sum.get("latest_snapshot") or db_sum.get("latest_history")
+        active = live_gate or fallback_snap
+        return {
+            "live_connected": bool(live_gate),
+            "live_http_code": live_code,
+            "source": "FRM_LIVE_8703" if live_gate else ("PG_SNAPSHOT_FALLBACK" if fallback_snap else "UNINITIALIZED"),
+            "active": active,
+            "live_gate": live_gate,
+            "db": db_sum,
+        }
+
+    @app.get("/api/l0/history")
+    async def api_l0_history(
+        days: int = 180,
+        regime: str = "ALL",
+        start_date: str = "",
+        end_date: str = "",
+        limit: int = 100,
+        offset: int = 0,
+        user: str = Depends(require_auth),
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            fetch_l0_regime_history, cfg, days, regime, start_date, end_date, limit, offset
+        )
+
+    @app.get("/api/l0/snapshots")
+    async def api_l0_snapshots(limit: int = 100, user: str = Depends(require_auth)) -> dict[str, Any]:
+        return await asyncio.to_thread(fetch_l0_snapshot_logs, cfg, limit)
+
+    @app.get("/api/l0/history/export.csv")
+    async def api_l0_export_csv(
+        days: int = 365,
+        regime: str = "ALL",
+        start_date: str = "",
+        end_date: str = "",
+        user: str = Depends(require_auth),
+    ) -> Response:
+        data = await asyncio.to_thread(
+            fetch_l0_regime_history, cfg, days, regime, start_date, end_date, 2500, 0
+        )
+        rows = data.get("rows") or []
+        buf = io.StringIO()
+        cols = [
+            "ref_date", "release_time", "regime", "composite_stress_score",
+            "stress_slope_5d", "global_position_scale", "spy_ewma_es_975_pct",
+            "vix", "vix_term_ratio", "skew", "move", "hy_oas_pct",
+            "fed_net_liq_bn", "fed_net_liq_4w_chg_pct",
+            "absorption_ratio_pct", "carry_unwind_score", "snapshot_hash",
+        ]
+        writer = csv.writer(buf)
+        writer.writerow(cols)
+        for r in rows:
+            out_row = []
+            for c in cols:
+                v = "" if r.get(c) is None else str(r.get(c))
+                # CISA CSV 公式注入防护
+                if v and v[0] in ("=", "+", "-", "@") and not re.match(r"^-?\d+(\.\d+)?$", v):
+                    v = "'" + v
+                out_row.append(v)
+            writer.writerow(out_row)
+        return Response(
+            content=buf.getvalue().encode("utf-8-sig"),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="global_risk_regime_history.csv"'},
+        )
+
+    @app.post("/api/jobs/frm_sync")
+    async def api_job_frm_sync(body: FrmSyncReq, user: str = Depends(require_auth)) -> dict[str, Any]:
+        script = cfg.resolve_script("p3_6_global_risk_layer/02_sync_frm_global_risk.py")
+        if not script.is_file():
+            raise HTTPException(
+                status_code=503,
+                detail="未挂载 p3_6_global_risk_layer/02_sync_frm_global_risk.py，请先同步代码并重建控制台容器",
+            )
+        try:
+            await asyncio.to_thread(
+                record_ops_audit_log,
+                cfg,
+                user,
+                "L0_FRM_SYNC_TRIGGERED",
+                {"mode": body.mode, "days": body.days},
+            )
+        except Exception:
+            pass
+        cmd = [
+            sys.executable,
+            str(script),
+            "--mode",
+            body.mode,
+            "--trigger-source",
+            f"web_console_{body.mode}",
+            "--out-dir",
+            str(cfg.task_log_dir),
+        ]
+        if body.days > 0:
+            cmd.extend(["--days", str(body.days)])
+        extra_env = {
+            "FRM_BRIDGE_URL": cfg.frm_bridge_url,
+            "FRM_QUANT_SERVICE_TOKEN": cfg.frm_service_token,
+            "QUANT_DB_HOST": cfg.pg_host,
+            "QUANT_DB_PORT": cfg.pg_port,
+            "QUANT_DB_NAME": cfg.pg_db,
+            "QUANT_DB_USER": cfg.pg_user,
+            "QUANT_DB_PASSWORD": os.environ.get("PGPASSWORD", ""),
+        }
+        cmd_display = f"python3 02_sync_frm_global_risk.py --mode {body.mode}" + (
+            f" --days {body.days}" if body.days > 0 else ""
+        )
+        rec = await manager.start_subprocess_job(
+            action=f"frm_l0_sync_{body.mode}",
+            title=f"同步 L0 全球风险历史 ({'全量 2019-至今' if body.mode == 'backfill' else '近 14 天增量'})",
+            argv=cmd,
+            cmd_display=cmd_display,
+            extra_env=extra_env,
+            timeout_sec=180,
+            artifact_kind="task",
+            serialize=True,
+        )
+        return rec.to_summary()
+
+    # ---- 自动化编排拓扑与工作流状态 ----
     @app.get("/api/n8n/status")
     async def api_n8n_status(user: str = Depends(require_auth)) -> dict[str, Any]:
         try:
             data = await asyncio.to_thread(fetch_n8n_and_strategies, cfg)
         except Exception as exc:
-            raise HTTPException(status_code=503, detail=f"读取 n8n 遥测失败: {redact_line(str(exc))}")
+            raise HTTPException(status_code=503, detail=f"读取自动化编排遥测失败: {redact_line(str(exc))}")
         n8n_ok, n8n_ms, _ = await _probe_http(f"{cfg.n8n_internal_url}/healthz")
         data["n8n_health"] = {"online": n8n_ok, "latency_ms": n8n_ms}
         data["n8n_public_url"] = cfg.n8n_public_url

@@ -34,3 +34,6 @@ task_logs/
 *.sqlite
 *.sqlite3
 *.db
+
+# Superpowers temporary scratch workspace
+.superpowers/

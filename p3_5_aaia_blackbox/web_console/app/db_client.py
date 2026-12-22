@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from config import Settings
+from job_runner import redact_line
 
 CST = timezone(timedelta(hours=8))
 
@@ -231,6 +232,8 @@ def fetch_n8n_and_strategies(settings: Settings) -> dict[str, Any]:
       'wf09_running', (SELECT count(*) FROM research_queue WHERE status = 'running'),
       'wf09_done', (SELECT count(*) FROM research_queue WHERE status = 'done'),
       'wf09_failed', (SELECT count(*) FROM research_queue WHERE status = 'failed'),
+      'wf11_last_review', (SELECT to_char(max(ts) AT TIME ZONE 'Asia/Shanghai', 'MM-DD HH24:MI') FROM agent_decision_log WHERE workflow_id = 'WF-11' OR (workflow_id = 'WF-10' AND ref_id LIKE 'univ_%')),
+      'wf11_active_symbols', (SELECT count(*) FROM symbol_registry WHERE ingest_enabled = true AND status <> 'disabled'),
       'strategies', (
         SELECT coalesce(json_agg(json_build_object(
           'strategy_id', s.strategy_id,
@@ -249,7 +252,24 @@ def fetch_n8n_and_strategies(settings: Settings) -> dict[str, Any]:
     """
     data = run_psql_json(settings, sql)
     if not isinstance(data, dict):
-        raise RuntimeError("无法读取 n8n 状态汇总")
+        raise RuntimeError("无法读取自动化编排状态汇总")
+    l0_sql = """
+    SELECT json_build_object(
+      'wf10_last_sync', (SELECT to_char(max(observed_at) AT TIME ZONE 'Asia/Shanghai', 'MM-DD HH24:MI') FROM global_risk_snapshot_log),
+      'wf10_regime', coalesce((SELECT regime FROM global_risk_snapshot_log ORDER BY observed_at DESC LIMIT 1), 'N/A')
+    )::text;
+    """
+    try:
+        l0_meta = run_psql_json(settings, l0_sql)
+        if isinstance(l0_meta, dict):
+            data["wf10_last_sync"] = l0_meta.get("wf10_last_sync")
+            data["wf10_regime"] = l0_meta.get("wf10_regime", "N/A")
+        else:
+            data.setdefault("wf10_last_sync", None)
+            data.setdefault("wf10_regime", "N/A")
+    except Exception:
+        data.setdefault("wf10_last_sync", None)
+        data.setdefault("wf10_regime", "N/A")
     return data
 
 
@@ -321,6 +341,188 @@ def record_ops_audit_log(
     SELECT json_build_object('id', id, 'ts', ts)::text FROM ins;
     """
     return run_psql_json(settings, sql)
+
+
+def fetch_l0_db_summary(settings: Settings) -> dict[str, Any]:
+    """查询 L0 全球风险历史表与只追加快照留档表的汇总状态（未建表时安全降级）。"""
+    sql = """
+    WITH hist_meta AS (
+      SELECT
+        count(*)::int AS total_days,
+        min(ref_date)::text AS min_date,
+        max(ref_date)::text AS max_date,
+        count(*) FILTER (WHERE regime = 'NORMAL')::int AS normal_days,
+        count(*) FILTER (WHERE regime = 'FRAGILE')::int AS fragile_days,
+        count(*) FILTER (WHERE regime = 'STRESS')::int AS stress_days,
+        count(*) FILTER (WHERE regime = 'CRISIS')::int AS crisis_days
+      FROM global_risk_regime_history
+      WHERE model_version = 'causal_v1'
+    ),
+    latest_hist AS (
+      SELECT row_to_json(t) AS row_data FROM (
+        SELECT ref_date::text, release_time::text, regime,
+               composite_stress_score::float8, stress_slope_5d::float8,
+               global_position_scale::float8, spy_ewma_es_975_pct::float8,
+               vix::float8, vix_term_ratio::float8, skew::float8, move::float8,
+               hy_oas_pct::float8, fed_net_liq_bn::float8, fed_net_liq_4w_chg_pct::float8,
+               absorption_ratio_pct::float8, carry_unwind_score::float8,
+               bucket_scales, snapshot_hash
+        FROM global_risk_regime_history
+        WHERE model_version = 'causal_v1'
+        ORDER BY ref_date DESC
+        LIMIT 1
+      ) t
+    ),
+    latest_snap AS (
+      SELECT row_to_json(s) AS snap_data FROM (
+        SELECT id, observed_at::text, snapshot_hash, data_trust_status,
+               regime, prev_regime, regime_changed,
+               composite_stress_score::float8, stress_slope_5d::float8,
+               global_position_scale::float8, trading_halt_recommended,
+               halt_reasons, bucket_risk_gates, symbol_overrides, trigger_source
+        FROM global_risk_snapshot_log
+        ORDER BY observed_at DESC, id DESC
+        LIMIT 1
+      ) s
+    ),
+    snap_meta AS (
+      SELECT
+        count(*)::int AS total_snapshots,
+        count(*) FILTER (WHERE regime_changed)::int AS regime_transitions
+      FROM global_risk_snapshot_log
+    )
+    SELECT json_build_object(
+      'tables_ready', true,
+      'history_meta', (SELECT row_to_json(hist_meta) FROM hist_meta),
+      'latest_history', (SELECT row_data FROM latest_hist),
+      'snapshot_meta', (SELECT row_to_json(snap_meta) FROM snap_meta),
+      'latest_snapshot', (SELECT snap_data FROM latest_snap)
+    )::text;
+    """
+    try:
+        return run_psql_json(settings, sql)
+    except Exception as exc:
+        return {
+            "tables_ready": False,
+            "error": redact_line(str(exc)),
+            "history_meta": {"total_days": 0, "min_date": None, "max_date": None, "normal_days": 0, "fragile_days": 0, "stress_days": 0, "crisis_days": 0},
+            "latest_history": None,
+            "snapshot_meta": {"total_snapshots": 0, "regime_transitions": 0},
+            "latest_snapshot": None,
+        }
+
+
+def fetch_l0_regime_history(
+    settings: Settings,
+    days: int = 180,
+    regime: str = "ALL",
+    start_date: str = "",
+    end_date: str = "",
+    limit: int = 200,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """分页查询 L0 全球风险日频因果历史序列并返回走势图采样点。"""
+    import re
+
+    conds = ["model_version = 'causal_v1'"]
+    reg_clean = (regime or "ALL").strip().upper()
+    if reg_clean in ("NORMAL", "FRAGILE", "STRESS", "CRISIS"):
+        conds.append(f"regime = '{reg_clean}'")
+
+    date_re = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+    if start_date and date_re.match(start_date.strip()):
+        conds.append(f"ref_date >= DATE '{start_date.strip()}'")
+    if end_date and date_re.match(end_date.strip()):
+        conds.append(f"ref_date <= DATE '{end_date.strip()}'")
+
+    if not start_date and not end_date and 1 <= days < 2500:
+        conds.append(
+            f"ref_date >= COALESCE((SELECT max(ref_date) FROM global_risk_regime_history WHERE model_version='causal_v1'), CURRENT_DATE) - INTERVAL '{int(days)} days'"
+        )
+
+    where_sql = " AND ".join(conds)
+    lim = max(1, min(int(limit), 2500))
+    off = max(0, int(offset))
+
+    sql = f"""
+    WITH filtered AS (
+      SELECT
+        ref_date::text AS ref_date,
+        to_char(release_time AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI') || ' UTC' AS release_time,
+        regime,
+        composite_stress_score::float8 AS composite_stress_score,
+        stress_slope_5d::float8 AS stress_slope_5d,
+        global_position_scale::float8 AS global_position_scale,
+        spy_ewma_es_975_pct::float8 AS spy_ewma_es_975_pct,
+        vix::float8 AS vix,
+        vix_term_ratio::float8 AS vix_term_ratio,
+        skew::float8 AS skew,
+        move::float8 AS move,
+        hy_oas_pct::float8 AS hy_oas_pct,
+        fed_net_liq_bn::float8 AS fed_net_liq_bn,
+        fed_net_liq_4w_chg_pct::float8 AS fed_net_liq_4w_chg_pct,
+        absorption_ratio_pct::float8 AS absorption_ratio_pct,
+        carry_unwind_score::float8 AS carry_unwind_score,
+        simm_squeeze_score::float8 AS simm_squeeze_score,
+        bucket_scales,
+        snapshot_hash
+      FROM global_risk_regime_history
+      WHERE {where_sql}
+    ),
+    paged AS (
+      SELECT * FROM filtered ORDER BY ref_date DESC LIMIT {lim} OFFSET {off}
+    ),
+    chart_pts AS (
+      SELECT ref_date, regime, composite_stress_score, global_position_scale, vix_term_ratio, move, hy_oas_pct
+      FROM filtered
+      ORDER BY ref_date ASC
+    )
+    SELECT json_build_object(
+      'total', (SELECT count(*)::int FROM filtered),
+      'rows', COALESCE((SELECT json_agg(row_to_json(paged) ORDER BY paged.ref_date DESC) FROM paged), '[]'::json),
+      'chart_series', COALESCE((SELECT json_agg(row_to_json(chart_pts) ORDER BY chart_pts.ref_date ASC) FROM chart_pts), '[]'::json)
+    )::text;
+    """
+    try:
+        return run_psql_json(settings, sql)
+    except Exception as exc:
+        return {"total": 0, "rows": [], "chart_series": [], "error": redact_line(str(exc))}
+
+
+def fetch_l0_snapshot_logs(settings: Settings, limit: int = 100) -> dict[str, Any]:
+    """查询 CISA 只追加防篡改实盘快照留档记录。"""
+    lim = max(1, min(int(limit), 500))
+    sql = f"""
+    WITH snaps AS (
+      SELECT
+        id,
+        to_char(observed_at AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD HH24:MI:SS') AS observed_cst,
+        snapshot_hash,
+        data_trust_status,
+        regime,
+        prev_regime,
+        regime_changed,
+        composite_stress_score::float8 AS composite_stress_score,
+        stress_slope_5d::float8 AS stress_slope_5d,
+        global_position_scale::float8 AS global_position_scale,
+        trading_halt_recommended,
+        halt_reasons,
+        bucket_risk_gates,
+        symbol_overrides,
+        trigger_source
+      FROM global_risk_snapshot_log
+      ORDER BY observed_at DESC, id DESC
+      LIMIT {lim}
+    )
+    SELECT json_build_object(
+      'total', (SELECT count(*)::int FROM global_risk_snapshot_log),
+      'snapshots', COALESCE((SELECT json_agg(row_to_json(snaps) ORDER BY snaps.id DESC) FROM snaps), '[]'::json)
+    )::text;
+    """
+    try:
+        return run_psql_json(settings, sql)
+    except Exception as exc:
+        return {"total": 0, "snapshots": [], "error": redact_line(str(exc))}
 
 
 def fetch_active_symbols(settings: Settings) -> list[str]:

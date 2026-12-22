@@ -4,7 +4,8 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Quant Team 全栈指挥中心 V3</title>
-  <link rel="stylesheet" href="/static/styles.css?v=3.4" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23111317'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-size='18' font-weight='700' fill='%23ffffff' font-family='sans-serif'%3EQ%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/static/styles.css?v=3.7" />
 </head>
 <body>
   <!-- 顶部单行指挥栏 -->
@@ -16,6 +17,7 @@
     </div>
 
     <div class="topbar-center" id="topbar-telemetry">
+      <button class="telemetry-pill telemetry-pill-btn mono" id="pill-l0" type="button" title="点击查看全球风险历史记录"><span class="dot"></span>L0: 探测中</button>
       <span class="telemetry-pill" id="pill-mac"><span class="dot"></span>Mac: 探测中</span>
       <span class="telemetry-pill" id="pill-nuc"><span class="dot"></span>NUC: 探测中</span>
       <span class="telemetry-pill mono" id="pill-hk"><span class="dot"></span>HK MT5: --</span>
@@ -39,15 +41,19 @@
           <button class="nav-item active" data-view="overview">
             <span class="nav-item-left"><span>⊞</span><span>总览与快捷控制台</span></span>
           </button>
+          <button class="nav-item" data-view="global-risk">
+            <span class="nav-item-left"><span>◈</span><span>全球风险历史 (L0)</span></span>
+            <span class="nav-badge" id="nav-l0-badge">L0</span>
+          </button>
           <button class="nav-item" data-view="hermes">
             <span class="nav-item-left"><span>◎</span><span>智能体矩阵 (10 席)</span></span>
           </button>
           <button class="nav-item" data-view="n8n">
-            <span class="nav-item-left"><span>⇄</span><span>自动化编排拓扑 (WF-01~09)</span></span>
+            <span class="nav-item-left"><span>⇄</span><span>自动化编排拓扑 (WF-01~11)</span></span>
           </button>
           <button class="nav-item" data-view="infra">
             <span class="nav-item-left"><span>⌘</span><span>基础设施巡检 (P0–P1)</span></span>
-            <span class="nav-badge">2</span>
+            <span class="nav-badge">3</span>
           </button>
           <button class="nav-item" data-view="pipeline">
             <span class="nav-item-left"><span>▤</span><span>行情与研究流水线 (P3)</span></span>
@@ -147,10 +153,159 @@
                 <h2 class="card-title">模块快捷入口</h2>
                 <span class="card-sub">按需进入详细视图</span>
               </div>
-              <button class="quick-link-row" data-jump="hermes"><span>进入智能体 10 席状态监控</span><span>→</span></button>
-              <button class="quick-link-row" data-jump="n8n"><span>查看自动化编排流程图 (WF-01~09)</span><span>→</span></button>
+              <button class="quick-link-row" data-jump="global-risk"><span>查看 L0 全球风险体制与历史记录</span><span>→</span></button>
+              <button class="quick-link-row" data-jump="hermes"><span>进入智能体 10 席监控与 Mac 模型切换</span><span>→</span></button>
+              <button class="quick-link-row" data-jump="n8n"><span>查看自动化编排流程图 (WF-01~11)</span><span>→</span></button>
               <button class="quick-link-row" data-jump="pipeline"><span>运行行情回补与门禁压测</span><span>→</span></button>
               <button class="quick-link-row" data-jump="audit"><span>打开智能体审计与 CIO 签字</span><span>→</span></button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== 视图 1.5：L0 全球风险历史记录与 6 大资产桶闸门 ==================== -->
+      <section id="view-global-risk" class="stack hidden">
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">全球风险体制与历史记录 (L0 Top-Down Risk-First)</h1>
+            <p class="page-sub" id="l0-subtitle">严格零前视因果日频体制序列 (2019–至今) · CISA 只追加实盘快照留档 · 6 大资产桶标的无关风险总闸</p>
+          </div>
+          <div class="header-actions">
+            <span class="badge" id="l0-source-badge">数据源探测中</span>
+            <button class="btn btn-sm" id="btn-l0-refresh">↻ 刷新</button>
+            <button class="btn btn-primary btn-sm" id="btn-l0-sync-inc">▶ 增量同步 (14天)</button>
+            <button class="btn btn-sm" id="btn-l0-sync-backfill">⟳ 全量历史回补 (2019–至今)</button>
+          </div>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-top"><span>当前全球风险体制</span><span class="badge" id="l0-kpi-trust">--</span></div>
+            <div class="kpi-value" id="l0-kpi-regime">--</div>
+            <div class="kpi-foot" id="l0-kpi-score">压力分 -- / 100 · 5d 斜率 --</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-top"><span>全局风险预算乘数</span><span class="badge blue">标的无关</span></div>
+            <div class="kpi-value mono" id="l0-kpi-scale">--</div>
+            <div class="kpi-foot" id="l0-kpi-hash">Snapshot #--</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-top"><span>因果历史覆盖天数</span><span class="badge green">零前视 PIT</span></div>
+            <div class="kpi-value mono" id="l0-kpi-days">--</div>
+            <div class="kpi-foot" id="l0-kpi-range">起止日期 -- ~ --</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-top"><span>只追加实盘快照留档</span><span class="badge amber">不可篡改</span></div>
+            <div class="kpi-value mono" id="l0-kpi-snaps">--</div>
+            <div class="kpi-foot" id="l0-kpi-transitions">体制跳变记录 -- 次</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">6 大全球资产桶通用风险闸门（跨标的自动继承）</h2>
+            <span class="card-sub" id="l0-bucket-note">依据 24 风险顶点 1D GARCH-EVT ES 与全局压力分动态缩放</span>
+          </div>
+          <div class="bucket-grid-6" id="l0-bucket-grid">
+            <div class="card-sub">正在加载资产桶风险闸门...</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">全球系统性风险压力分历史走势 (0–100)</h2>
+            <span class="card-sub mono" id="l0-chart-meta">警戒线：38 FRAGILE · 55 STRESS · 75 CRISIS</span>
+          </div>
+          <div class="l0-toolbar">
+            <div class="l0-range-group" id="l0-range-group">
+              <button class="l0-range-btn" type="button" data-days="30">30D</button>
+              <button class="l0-range-btn" type="button" data-days="90">90D</button>
+              <button class="l0-range-btn active" type="button" data-days="180">180D</button>
+              <button class="l0-range-btn" type="button" data-days="365">1Y</button>
+              <button class="l0-range-btn" type="button" data-days="2500">全量(2019+)</button>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+              <select class="select" id="l0-filter-regime" style="width:130px;">
+                <option value="ALL">全部体制</option>
+                <option value="NORMAL">NORMAL</option>
+                <option value="FRAGILE">FRAGILE</option>
+                <option value="STRESS">STRESS</option>
+                <option value="CRISIS">CRISIS</option>
+              </select>
+              <input type="date" class="input" id="l0-filter-start" style="width:142px;" title="起始日期" />
+              <input type="date" class="input" id="l0-filter-end" style="width:142px;" title="结束日期" />
+              <button class="btn btn-sm" id="btn-l0-apply-filter" type="button">筛选</button>
+              <a class="btn btn-sm" id="link-l0-export-csv" href="/api/l0/history/export.csv?days=180" target="_blank" rel="noopener noreferrer">⬇ 导出 CSV</a>
+            </div>
+          </div>
+          <div class="l0-chart-wrap">
+            <svg class="l0-chart-svg" id="l0-chart-svg" viewBox="0 0 920 220" preserveAspectRatio="none"></svg>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div class="l0-subtabs">
+              <button class="l0-subtab active" id="btn-l0-tab-history" type="button">日频因果历史序列 (PIT)</button>
+              <button class="l0-subtab" id="btn-l0-tab-snapshots" type="button">不可篡改快照留档日志 (Append-Only)</button>
+            </div>
+            <span class="card-sub mono" id="l0-table-count">共 0 条记录</span>
+          </div>
+
+          <div id="l0-panel-history">
+            <div class="data-table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>观测日</th>
+                    <th>PIT 发布时刻</th>
+                    <th>体制</th>
+                    <th>压力分</th>
+                    <th>5d 斜率</th>
+                    <th>全局乘数</th>
+                    <th>SPY 1D ES</th>
+                    <th>VIX/3M</th>
+                    <th>MOVE</th>
+                    <th>HY OAS</th>
+                    <th>美元净流动(B)</th>
+                    <th>PCA 吸收率</th>
+                    <th>套息压力</th>
+                  </tr>
+                </thead>
+                <tbody id="l0-history-tbody">
+                  <tr><td colspan="13" class="card-sub">等待加载全球风险历史数据...</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="pagination-bar">
+              <span id="l0-page-info">第 1 页</span>
+              <div style="display:flex;gap:6px;">
+                <button class="btn btn-sm" id="btn-l0-prev" type="button">← 上一页</button>
+                <button class="btn btn-sm" id="btn-l0-next" type="button">下一页 →</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="l0-panel-snapshots" class="hidden">
+            <div class="data-table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>留档 ID</th>
+                    <th>采集时间 (CST)</th>
+                    <th>Snapshot Hash</th>
+                    <th>可信度</th>
+                    <th>体制变迁</th>
+                    <th>压力分</th>
+                    <th>全局乘数</th>
+                    <th>建议停机</th>
+                    <th>触发来源</th>
+                  </tr>
+                </thead>
+                <tbody id="l0-snapshots-tbody">
+                  <tr><td colspan="9" class="card-sub">等待加载不可篡改快照日志...</td></tr>
+                </tbody>
+              </table>
             </div>
           </div>
         </div>
@@ -180,11 +335,82 @@
 
           <div class="node-panel">
             <div class="card-header" style="margin-bottom:4px;">
-              <h2 class="card-title">Mac M5 Pro 算力面 · 3 席</h2>
+              <h2 class="card-title">Mac M5 Pro 研发面 · 3 席</h2>
               <span class="card-sub mono">100.91.179.27:8651–8653</span>
             </div>
-            <div class="card-sub mono">oMLX :8888 · Qwen4-35B-A3B-4bit</div>
+            <div class="card-sub mono" id="mac-llm-subtitle">现行基准：gemini-4-neon (high) · 支持在线动态切换</div>
             <div class="agent-grid-mac" id="hermes-mac-grid"></div>
+
+            <div class="mac-llm-box">
+              <div class="card-header" style="margin-bottom:8px;">
+                <h3 class="card-title" style="font-size:13px;">Mac 3 席 LLM 动态切换面板</h3>
+                <span class="badge" id="mac-llm-bridge-badge">检测控制桥 (:8650)</span>
+              </div>
+              <div class="form-row">
+                <div class="form-group">
+                  <label class="form-label">目标席位</label>
+                  <select class="select" id="mac-llm-role">
+                    <option value="all">全部 3 席 (researcher + constructor + quantdev)</option>
+                    <option value="researcher">researcher (:8651 策略研究)</option>
+                    <option value="constructor">constructor (:8652 组合构建)</option>
+                    <option value="quantdev">quantdev (:8653 策略编码)</option>
+                  </select>
+                </div>
+                <div class="form-group">
+                  <label class="form-label">快捷模型预设</label>
+                  <select class="select" id="mac-llm-preset">
+                    <option value="gemini-neon-high">Gemini 4 Neon (High · 当前默认)</option>
+                    <option value="gemini-neon-xhigh">Gemini 4 Neon (XHigh · 深度推理)</option>
+                    <option value="gemini-carbon-high">Gemini 4 Carbon (High)</option>
+                    <option value="gemini-hydrogen-high">Gemini 4 Hydrogen (High)</option>
+                    <option value="gemini-api-neon-high">Gemini 4 Neon (High · API Key)</option>
+                    <option value="omlx-qwen4">本地 oMLX · Qwen4-35B-A3B-4bit</option>
+                    <option value="">自定义参数 (使用下方组合)</option>
+                  </select>
+                </div>
+              </div>
+              <div class="form-row" id="mac-llm-custom-row">
+                <div class="form-group">
+                  <label class="form-label">Provider</label>
+                  <select class="select mono" id="mac-llm-provider">
+                    <option value="google-ai-ultra">google-ai-ultra</option>
+                    <option value="gemini">gemini</option>
+                    <option value="openai-api">openai-api (oMLX)</option>
+                    <option value="deepseek">deepseek</option>
+                  </select>
+                </div>
+                <div class="form-group">
+                  <label class="form-label">模型 ID</label>
+                  <select class="select mono" id="mac-llm-model">
+                    <option value="gemini-4-neon">gemini-4-neon</option>
+                    <option value="gemini-4-carbon">gemini-4-carbon</option>
+                    <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
+                    <option value="gemini-4-argon">gemini-4-argon</option>
+                    <option value="gemini-3.8-flash">gemini-3.8-flash</option>
+                    <option value="Qwen4-35B-A3B-4bit">Qwen4-35B-A3B-4bit</option>
+                    <option value="deepseek-reasoner">deepseek-reasoner</option>
+                    <option value="deepseek-chat">deepseek-chat</option>
+                  </select>
+                </div>
+                <div class="form-group">
+                  <label class="form-label">思考深度</label>
+                  <select class="select mono" id="mac-llm-effort">
+                    <option value="high">high</option>
+                    <option value="xhigh">xhigh</option>
+                    <option value="medium">medium</option>
+                    <option value="low">low</option>
+                  </select>
+                </div>
+              </div>
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                <button class="btn btn-primary btn-sm" id="btn-mac-llm-apply" type="button">✓ 应用并切换 Mac 席位模型</button>
+                <span class="card-sub" id="mac-llm-status-msg"></span>
+              </div>
+              <div class="cli-copy-box hidden" id="mac-llm-cli-box">
+                <code class="mono" id="mac-llm-cli-cmd"></code>
+                <button class="btn btn-sm" id="btn-copy-mac-cli" type="button">复制本机命令</button>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -192,7 +418,7 @@
           <div class="card-header">
             <h2 class="card-title">核心非 LLM 确定性服务探活（无 AI 介入层）</h2>
           </div>
-          <div class="grid-3" id="infra-services-grid"></div>
+          <div class="grid-4" id="infra-services-grid"></div>
         </div>
       </section>
 
@@ -200,8 +426,8 @@
       <section id="view-n8n" class="stack hidden">
         <div class="page-header">
           <div>
-            <h1 class="page-title">自动化编排逻辑拓扑与工作流入口 (WF-01 ~ WF-09)</h1>
-            <p class="page-sub">展示数据采集底座与策略 Stage-Gate (G0→G5) 顺序流水线依赖关系，支持直达编排画布与快捷触发</p>
+            <h1 class="page-title">自动化编排逻辑拓扑与工作流入口 (WF-01 ~ WF-11)</h1>
+            <p class="page-sub">展示数据采集底座、L0 全球风险同步 (WF-10)、动态标的准入复核 (WF-11) 与策略 Stage-Gate (G0→G5) 顺序流水线依赖关系</p>
           </div>
           <div class="header-actions">
             <a class="btn btn-primary btn-sm" id="link-n8n-public" href="https://n8n.quuda.com" target="_blank" rel="noopener noreferrer">进入自动化公网控制台 ↗</a>
@@ -216,7 +442,7 @@
               <span>● 泳道一：数据采集与运维监控闭环（24×5 / 每日定时）</span>
               <span class="card-sub">实线：已上线运行 ｜ 虚线：P4 演进预留</span>
             </div>
-            <svg class="flow-svg" viewBox="0 0 1080 215" xmlns="http://www.w3.org/2000/svg">
+            <svg class="flow-svg" viewBox="0 0 1080 278" xmlns="http://www.w3.org/2000/svg">
               <defs>
                 <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
                   <path d="M 0 1 L 10 5 L 0 9 z" fill="#1d4ed8" />
@@ -233,100 +459,116 @@
               <text x="80" y="49" font-size="11" fill="#059669" font-family="monospace" id="svg-wf01-meta">market_bars · 加载中</text>
 
               <!-- WF-02 -->
-              <rect x="12" y="74" width="290" height="50" rx="6" fill="#ffffff" stroke="#d0d7e2" stroke-width="1.2" />
-              <rect x="22" y="85" width="48" height="28" rx="4" fill="#e0ebff" />
-              <text x="46" y="103" text-anchor="middle" font-size="11" font-weight="700" fill="#1d4ed8" font-family="monospace">WF-02</text>
-              <text x="80" y="96" font-size="13" font-weight="700" fill="#0f172a">宏观禁交日历</text>
-              <text x="80" y="113" font-size="11" fill="#059669" font-family="monospace" id="svg-wf02-meta">blackout_events · 加载中</text>
+              <rect x="12" y="72" width="290" height="50" rx="6" fill="#ffffff" stroke="#d0d7e2" stroke-width="1.2" />
+              <rect x="22" y="83" width="48" height="28" rx="4" fill="#e0ebff" />
+              <text x="46" y="101" text-anchor="middle" font-size="11" font-weight="700" fill="#1d4ed8" font-family="monospace">WF-02</text>
+              <text x="80" y="94" font-size="13" font-weight="700" fill="#0f172a">宏观禁交日历</text>
+              <text x="80" y="111" font-size="11" fill="#059669" font-family="monospace" id="svg-wf02-meta">blackout_events · 加载中</text>
 
               <!-- WF-07 -->
-              <rect x="12" y="138" width="290" height="50" rx="6" fill="#ffffff" stroke="#d0d7e2" stroke-width="1.2" />
-              <rect x="22" y="149" width="48" height="28" rx="4" fill="#e0ebff" />
-              <text x="46" y="167" text-anchor="middle" font-size="11" font-weight="700" fill="#1d4ed8" font-family="monospace">WF-07</text>
-              <text x="80" y="160" font-size="13" font-weight="700" fill="#0f172a">心跳断链监控</text>
-              <text x="80" y="177" font-size="11" fill="#059669" font-family="monospace" id="svg-wf07-meta">account_snapshot · 加载中</text>
+              <rect x="12" y="134" width="290" height="50" rx="6" fill="#ffffff" stroke="#d0d7e2" stroke-width="1.2" />
+              <rect x="22" y="145" width="48" height="28" rx="4" fill="#e0ebff" />
+              <text x="46" y="163" text-anchor="middle" font-size="11" font-weight="700" fill="#1d4ed8" font-family="monospace">WF-07</text>
+              <text x="80" y="156" font-size="13" font-weight="700" fill="#0f172a">心跳断链监控</text>
+              <text x="80" y="173" font-size="11" fill="#059669" font-family="monospace" id="svg-wf07-meta">account_snapshot · 加载中</text>
+
+              <!-- WF-10 -->
+              <rect x="12" y="196" width="290" height="50" rx="6" fill="#ffffff" stroke="#93c5fd" stroke-width="1.3" />
+              <rect x="22" y="207" width="48" height="28" rx="4" fill="#dbeafe" />
+              <text x="46" y="225" text-anchor="middle" font-size="11" font-weight="700" fill="#1d4ed8" font-family="monospace">WF-10</text>
+              <text x="80" y="218" font-size="13" font-weight="700" fill="#0f172a">L0 全球风险同步</text>
+              <text x="80" y="235" font-size="11" fill="#059669" font-family="monospace" id="svg-wf10-meta">global_risk · 加载中</text>
 
               <!-- 汇聚曲线 -->
-              <path d="M 302 35 C 370 35, 385 99, 455 99" fill="none" stroke="#1d4ed8" stroke-width="1.8" marker-end="url(#arr-blue)" />
-              <path d="M 302 99 L 455 99" fill="none" stroke="#1d4ed8" stroke-width="1.8" marker-end="url(#arr-blue)" />
-              <path d="M 302 163 C 370 163, 385 99, 455 99" fill="none" stroke="#1d4ed8" stroke-width="1.8" marker-end="url(#arr-blue)" />
+              <path d="M 302 35 C 370 35, 385 128, 455 128" fill="none" stroke="#1d4ed8" stroke-width="1.8" marker-end="url(#arr-blue)" />
+              <path d="M 302 97 C 370 97, 385 128, 455 128" fill="none" stroke="#1d4ed8" stroke-width="1.8" marker-end="url(#arr-blue)" />
+              <path d="M 302 159 C 370 159, 385 128, 455 128" fill="none" stroke="#1d4ed8" stroke-width="1.8" marker-end="url(#arr-blue)" />
+              <path d="M 302 221 C 370 221, 385 128, 455 128" fill="none" stroke="#1d4ed8" stroke-width="1.8" marker-end="url(#arr-blue)" />
 
               <!-- quant_ops 总线（冷钢石墨主核） -->
-              <rect x="465" y="66" width="205" height="66" rx="8" fill="#111317" stroke="#272b33" stroke-width="1.2" />
-              <text x="567" y="95" text-anchor="middle" font-size="14" font-weight="700" fill="#f8fafc" font-family="monospace">quant_ops (PG16)</text>
-              <text x="567" y="116" text-anchor="middle" font-size="11.5" fill="#94a3b8">同源数据总线 · 哈希链黑匣子</text>
+              <rect x="465" y="95" width="205" height="66" rx="8" fill="#111317" stroke="#272b33" stroke-width="1.2" />
+              <text x="567" y="124" text-anchor="middle" font-size="14" font-weight="700" fill="#f8fafc" font-family="monospace">quant_ops (PG16)</text>
+              <text x="567" y="145" text-anchor="middle" font-size="11.5" fill="#94a3b8">同源数据总线 · L0 · 黑匣子</text>
 
               <!-- 输出到 WF-04 -->
-              <path d="M 670 99 L 748 99" fill="none" stroke="#1d4ed8" stroke-width="1.8" marker-end="url(#arr-blue)" />
+              <path d="M 670 128 L 748 128" fill="none" stroke="#1d4ed8" stroke-width="1.8" marker-end="url(#arr-blue)" />
 
               <!-- WF-04 -->
-              <rect x="758" y="60" width="305" height="78" rx="8" fill="#ffffff" stroke="#d0d7e2" stroke-width="1.2" />
-              <rect x="772" y="72" width="50" height="22" rx="4" fill="#e0ebff" />
-              <text x="797" y="87" text-anchor="middle" font-size="11" font-weight="700" fill="#1d4ed8" font-family="monospace">WF-04</text>
-              <rect x="830" y="72" width="115" height="22" rx="4" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1" />
-              <text x="887" y="87" text-anchor="middle" font-size="11" font-weight="700" fill="#059669">ACTIVE · 飞书日报</text>
-              <text x="772" y="113" font-size="13.5" font-weight="700" fill="#0f172a">PM 每日运营日结</text>
-              <text x="772" y="129" font-size="11" fill="#64748b" font-family="monospace" id="svg-wf04-meta">最近运行: --</text>
+              <rect x="758" y="89" width="305" height="78" rx="8" fill="#ffffff" stroke="#d0d7e2" stroke-width="1.2" />
+              <rect x="772" y="101" width="50" height="22" rx="4" fill="#e0ebff" />
+              <text x="797" y="116" text-anchor="middle" font-size="11" font-weight="700" fill="#1d4ed8" font-family="monospace">WF-04</text>
+              <rect x="830" y="101" width="115" height="22" rx="4" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1" />
+              <text x="887" y="116" text-anchor="middle" font-size="11" font-weight="700" fill="#059669">ACTIVE · 飞书日报</text>
+              <text x="772" y="142" font-size="13.5" font-weight="700" fill="#0f172a">PM 每日运营日结 (含 L0)</text>
+              <text x="772" y="158" font-size="11" fill="#64748b" font-family="monospace" id="svg-wf04-meta">最近运行: --</text>
 
               <!-- 跨泳道依赖提示 -->
-              <text x="235" y="206" font-size="11" fill="#434655">↓ WF-01 同源 K 线注入 → WF-05 策略状态机门禁</text>
-              <text x="640" y="206" font-size="11" fill="#434655">↓ WF-02 宏观禁交 &amp; WF-07 心跳断链 → WF-03 实盘风控护栏 (P4)</text>
+              <text x="160" y="268" font-size="11" fill="#434655">↓ WF-01 K 线 &amp; WF-10 L0 风险注入 → WF-05/WF-06 门禁评审</text>
+              <text x="610" y="268" font-size="11" fill="#434655">↓ WF-02 宏观禁交 &amp; WF-07 心跳断链 → WF-03 实盘风控护栏 (P4)</text>
             </svg>
           </div>
 
           <div class="flow-box">
             <div class="flow-lane-title">
-              <span>● 泳道二：策略研发 → 门禁验收 (G0–G3) → 投委会 (G4) → 人类 CIO (G5) → 实盘执行顺序流水线</span>
+              <span>● 泳道二：动态选标 (WF-11) → 策略研发 → 门禁验收 (G0–G3) → 投委会 (G4) → 人类 CIO (G5) → 实盘执行顺序流水线</span>
               <span class="card-sub">严格 Stage-Gate 防跳关</span>
             </div>
             <svg class="flow-svg" viewBox="0 0 1080 128" xmlns="http://www.w3.org/2000/svg">
+              <!-- WF-11 -->
+              <rect x="10" y="14" width="136" height="98" rx="9" fill="#ffffff" stroke="#93c5fd" stroke-width="1.3" />
+              <text x="20" y="34" font-size="11" font-weight="700" fill="#0037b0" font-family="monospace">WF-11</text>
+              <text x="20" y="55" font-size="12.5" font-weight="700" fill="#131b2e">动态标的准入</text>
+              <text x="20" y="74" font-size="10.5" fill="#64697d">symbol_registry</text>
+              <text x="20" y="96" font-size="10" fill="#006c4a" font-family="monospace" id="svg-wf11-meta">活跃池: --</text>
+              <path d="M 146 63 L 162 63" stroke="#1d4ed8" stroke-width="2" marker-end="url(#arr-blue)" />
+
               <!-- WF-09 -->
-              <rect x="10" y="14" width="154" height="98" rx="9" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.3" />
-              <text x="22" y="34" font-size="11" font-weight="700" fill="#0037b0" font-family="monospace">WF-09</text>
-              <text x="22" y="55" font-size="13" font-weight="700" fill="#131b2e">Mac 算力队列派发</text>
-              <text x="22" y="74" font-size="11" fill="#64697d">Qwen4-35B 研究</text>
-              <text x="22" y="96" font-size="10.5" fill="#006c4a" font-family="monospace" id="svg-wf09-meta">queued:0 done:0</text>
-              <path d="M 164 63 L 188 63" stroke="#1d4ed8" stroke-width="2" marker-end="url(#arr-blue)" />
+              <rect x="166" y="14" width="136" height="98" rx="9" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.3" />
+              <text x="176" y="34" font-size="11" font-weight="700" fill="#0037b0" font-family="monospace">WF-09</text>
+              <text x="176" y="55" font-size="12.5" font-weight="700" fill="#131b2e">Mac 算力队列</text>
+              <text x="176" y="74" font-size="10.5" fill="#64697d">Gemini 4 Neon 研究</text>
+              <text x="176" y="96" font-size="10" fill="#006c4a" font-family="monospace" id="svg-wf09-meta">q:0 run:0 ok:0</text>
+              <path d="M 302 63 L 318 63" stroke="#1d4ed8" stroke-width="2" marker-end="url(#arr-blue)" />
 
               <!-- WF-05 -->
-              <rect x="194" y="14" width="154" height="98" rx="9" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.3" />
-              <text x="206" y="34" font-size="11" font-weight="700" fill="#0037b0" font-family="monospace">WF-05</text>
-              <text x="206" y="55" font-size="13" font-weight="700" fill="#131b2e">策略状态机门禁</text>
-              <text x="206" y="74" font-size="11" fill="#64697d">G0→G1→G2→G3</text>
-              <text x="206" y="96" font-size="10.5" fill="#006c4a" font-family="monospace" id="svg-wf05-meta">ACTIVE · 防跳关</text>
-              <path d="M 348 63 L 372 63" stroke="#1d4ed8" stroke-width="2" marker-end="url(#arr-blue)" />
+              <rect x="322" y="14" width="136" height="98" rx="9" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.3" />
+              <text x="332" y="34" font-size="11" font-weight="700" fill="#0037b0" font-family="monospace">WF-05</text>
+              <text x="332" y="55" font-size="12.5" font-weight="700" fill="#131b2e">策略状态机门禁</text>
+              <text x="332" y="74" font-size="10.5" fill="#64697d">G0→G1→G2→G3</text>
+              <text x="332" y="96" font-size="10" fill="#006c4a" font-family="monospace" id="svg-wf05-meta">ACTIVE · 防跳关</text>
+              <path d="M 458 63 L 474 63" stroke="#1d4ed8" stroke-width="2" marker-end="url(#arr-blue)" />
 
               <!-- WF-06 -->
-              <rect x="378" y="14" width="154" height="98" rx="9" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.3" />
-              <text x="390" y="34" font-size="11" font-weight="700" fill="#0037b0" font-family="monospace">WF-06</text>
-              <text x="390" y="55" font-size="13" font-weight="700" fill="#131b2e">投委会四方评审</text>
-              <text x="390" y="74" font-size="11" fill="#64697d">G4 四席对抗</text>
-              <text x="390" y="96" font-size="10.5" fill="#006c4a" font-family="monospace" id="svg-wf06-meta">ACTIVE · 黑匣子</text>
-              <path d="M 532 63 L 556 63" stroke="#1d4ed8" stroke-width="2" marker-end="url(#arr-blue)" />
+              <rect x="478" y="14" width="136" height="98" rx="9" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.3" />
+              <text x="488" y="34" font-size="11" font-weight="700" fill="#0037b0" font-family="monospace">WF-06</text>
+              <text x="488" y="55" font-size="12.5" font-weight="700" fill="#131b2e">投委会四方评审</text>
+              <text x="488" y="74" font-size="10.5" fill="#64697d">G4 四席对抗</text>
+              <text x="488" y="96" font-size="10" fill="#006c4a" font-family="monospace" id="svg-wf06-meta">ACTIVE · 黑匣子</text>
+              <path d="M 614 63 L 630 63" stroke="#1d4ed8" stroke-width="2" marker-end="url(#arr-blue)" />
 
               <!-- HITL -->
-              <rect x="562" y="14" width="154" height="98" rx="9" fill="#fff7ed" stroke="#9a3412" stroke-width="1.6" />
-              <rect x="574" y="22" width="44" height="18" rx="4" fill="#9a3412" />
-              <text x="596" y="35" text-anchor="middle" font-size="10.5" font-weight="700" fill="#ffffff" font-family="monospace">HITL</text>
-              <text x="574" y="57" font-size="13" font-weight="700" fill="#131b2e">人类 CIO 终审签字</text>
-              <text x="574" y="76" font-size="11" fill="#8d4b00">02_record_cio_signoff</text>
-              <text x="574" y="96" font-size="10.5" font-weight="700" fill="#8d4b00">G5 人工硬红线</text>
-              <path d="M 716 63 L 740 63" stroke="#94a3b8" stroke-width="2" stroke-dasharray="4 4" marker-end="url(#arr-gray)" />
+              <rect x="634" y="14" width="136" height="98" rx="9" fill="#fff7ed" stroke="#9a3412" stroke-width="1.6" />
+              <rect x="644" y="22" width="44" height="18" rx="4" fill="#9a3412" />
+              <text x="666" y="35" text-anchor="middle" font-size="10.5" font-weight="700" fill="#ffffff" font-family="monospace">HITL</text>
+              <text x="644" y="57" font-size="12.5" font-weight="700" fill="#131b2e">人类 CIO 签字</text>
+              <text x="644" y="76" font-size="10" fill="#8d4b00">02_record_cio_signoff</text>
+              <text x="644" y="96" font-size="10" font-weight="700" fill="#8d4b00">G5 人工硬红线</text>
+              <path d="M 770 63 L 786 63" stroke="#94a3b8" stroke-width="2" stroke-dasharray="4 4" marker-end="url(#arr-gray)" />
 
               <!-- WF-03 (P4) -->
-              <rect x="746" y="14" width="154" height="98" rx="9" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.3" stroke-dasharray="5 4" />
-              <text x="758" y="34" font-size="11" font-weight="700" fill="#64748b" font-family="monospace">WF-03</text>
-              <text x="758" y="55" font-size="13" font-weight="700" fill="#475569">MT5 模拟/实盘执行</text>
-              <text x="758" y="74" font-size="11" fill="#64748b">L1/L2/L3 硬风控</text>
-              <text x="758" y="96" font-size="10.5" fill="#64748b">P4 规划 · 虚线预留</text>
-              <path d="M 900 63 L 924 63" stroke="#94a3b8" stroke-width="2" stroke-dasharray="4 4" marker-end="url(#arr-gray)" />
+              <rect x="790" y="14" width="136" height="98" rx="9" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.3" stroke-dasharray="5 4" />
+              <text x="800" y="34" font-size="11" font-weight="700" fill="#64748b" font-family="monospace">WF-03</text>
+              <text x="800" y="55" font-size="12.5" font-weight="700" fill="#475569">MT5 受控执行</text>
+              <text x="800" y="74" font-size="10.5" fill="#64748b">L0/L1/L2/L3 风控</text>
+              <text x="800" y="96" font-size="10" fill="#64748b">P4 :8704 预留</text>
+              <path d="M 926 63 L 942 63" stroke="#94a3b8" stroke-width="2" stroke-dasharray="4 4" marker-end="url(#arr-gray)" />
 
               <!-- WF-08 (P4) -->
-              <rect x="930" y="14" width="140" height="98" rx="9" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.3" stroke-dasharray="5 4" />
-              <text x="942" y="34" font-size="11" font-weight="700" fill="#64748b" font-family="monospace">WF-08</text>
-              <text x="942" y="55" font-size="13" font-weight="700" fill="#475569">绩效归因复盘</text>
-              <text x="942" y="74" font-size="11" fill="#64748b">实盘滑点对账</text>
-              <text x="942" y="96" font-size="10.5" fill="#64748b">P4 规划 · 虚线预留</text>
+              <rect x="946" y="14" width="124" height="98" rx="9" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.3" stroke-dasharray="5 4" />
+              <text x="956" y="34" font-size="11" font-weight="700" fill="#64748b" font-family="monospace">WF-08</text>
+              <text x="956" y="55" font-size="12.5" font-weight="700" fill="#475569">绩效归因复盘</text>
+              <text x="956" y="74" font-size="10.5" fill="#64748b">实盘滑点对账</text>
+              <text x="956" y="96" font-size="10" fill="#64748b">P4 规划 · 预留</text>
             </svg>
           </div>
 
@@ -395,7 +637,7 @@
               <div class="form-group">
                 <label class="form-label">测试目标节点</label>
                 <select class="select" id="smoke-target">
-                  <option value="mac_omlx">Mac 研究/编码网关 (gemini-4-neon / oMLX)</option>
+                  <option value="mac_omlx">Mac 研发席位 (默认 Gemini 4 Neon High)</option>
                   <option value="validator">NUC validator (deepseek-reasoner)</option>
                   <option value="risk">NUC risk (deepseek-reasoner)</option>
                   <option value="pm">NUC pm (deepseek-chat)</option>
@@ -464,7 +706,7 @@
                 <span class="agent-name"><span class="dot"></span>4. 核心品种与报价校验</span>
                 <span class="agent-lat">待检测</span>
               </div>
-              <div class="agent-meta">核验 XAUUSD-ECN / NAS100. 订阅与最新 K 线</div>
+              <div class="agent-meta">核验活跃品种池订阅与最新 K 线</div>
             </div>
           </div>
 
@@ -620,6 +862,8 @@ C:\Quant\p1_hk_bridge\start_bridge.ps1 -BindHost 100.84.210.46 -NucTailscaleIp 1
                   <option value="WF-09">WF-09 (Mac研发)</option>
                   <option value="WF-04">WF-04 (PM日报)</option>
                   <option value="WF-02">WF-02 (宏观日历)</option>
+                  <option value="WF-10">WF-10 (L0全球风险同步)</option>
+                  <option value="WF-11">WF-11 (动态标的准入评审)</option>
                   <option value="HITL">HITL (人类签字)</option>
                 </select>
               </div>
@@ -763,6 +1007,6 @@ C:\Quant\p1_hk_bridge\start_bridge.ps1 -BindHost 100.84.210.46 -NucTailscaleIp 1
     </div>
   </div>
 
-  <script src="/static/app.js?v=3.4"></script>
+  <script src="/static/app.js?v=3.7"></script>
 </body>
 </html>

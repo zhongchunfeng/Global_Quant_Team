@@ -1,5 +1,6 @@
-# 动态标的物选择模块（Universe Selection）部署与实弹验收手册
+# P3.7 动态标的物选择模块（Universe Selection · `WF-11`）部署与实弹验收手册
 
+> **阶段编号说明（2026-12-22 合龙统一）**：因 n8n 实机已将 `WF-10` 分配给 P3.6 L0 全球宏观风险同步，本模块统一归口为 **P3.7 / `WF-11`**（Webhook `wf11/universe-propose`，Header `X-WF11-Token`；`:8702` 同时向下兼容读取旧变量 `WF10_WEBHOOK_TOKEN`）。
 > **对应设计定稿**：[2026-12-18-universe-selection-design.md](../docs/superpowers/specs/2026-12-18-universe-selection-design.md)  
 > **对应实施计划**：[2026-12-18-universe-selection.md](../docs/superpowers/plans/2026-12-18-universe-selection.md)
 
@@ -57,7 +58,7 @@ for p in sorted(spec.get('paths', {}).keys()):
 RELAY_BASE_URL=http://172.17.0.1:8701
 RELAY_AUTH_TOKEN=<与 /etc/quant-bridge/relay.env 一致>
 N8N_BASE_URL=http://127.0.0.1:5678
-WF10_WEBHOOK_TOKEN=<与 n8n WF-10 Webhook Header Auth (X-WF10-Token) 一致的随机密钥>
+WF11_WEBHOOK_TOKEN=<与 n8n WF-11 Webhook Header Auth (X-WF11-Token) 一致的随机密钥>
 # 可选：按上面探测出的实际路径填写，留空则自动优雅降级为 mt5_only_fallback
 OPENBB_MACRO_BASE_URL=http://127.0.0.1:8090
 OPENBB_MACRO_ENDPOINTS_JSON='{"vix":"/api/v1/your_verified_endpoint"}'
@@ -85,7 +86,7 @@ cd ~/docker/p3_5_aaia_blackbox/web_console
 | `p2_n8n_workflows/WF-01_market_bars_ingest_v3_dynamic_selfheal.json` | 旧 `WF-01` | Postgres (`quant_app`) + Relay Header Auth |
 | `p3_5_aaia_blackbox/n8n_workflows/WF-02_macro_blackout_events_v3_dynamic_aaia.json` | 旧 `WF-02` | Postgres (`quant_app`) + `macro` Header Auth + 飞书 Hook |
 | `p3_5_aaia_blackbox/n8n_workflows/WF-09_mac_queue_dispatcher_v2_aaia.json` | 原 `WF-09`（原地更新） | Postgres (`quant_app`) + Mac 3 席 Header Auth |
-| `p3_5_aaia_blackbox/n8n_workflows/WF-10_universe_admission_review.json` | 新增 | Webhook Header Auth (`X-WF10-Token`) + Postgres (`quant_app`) + Relay Auth + `risk` Header Auth + 飞书 Hook |
+| `p3_5_aaia_blackbox/n8n_workflows/WF-11_universe_admission_review.json` | 新增（P3.7，已避让 P3.6 L0 `WF-10`） | Webhook Header Auth (`X-WF11-Token`) + Postgres (`quant_app`) + Relay Auth + `risk` Header Auth + 飞书 Hook |
 
 ---
 
@@ -114,7 +115,7 @@ export MAC_CONSTRUCTOR_API_KEY="$(grep -E '^API_SERVER_KEY=' ~/.hermes/profiles/
 # 1. 本地 Dry-Run（不提交 NUC，先检查 shortlist、相关性矩阵与 Gemini Neon 提案）
 python3 p3_research_pipeline/mac_dev_kit/mac_universe_selector.py --mode propose --dry-run
 
-# 2. 正式提交至 NUC WF-10（经 :8702 零信任代理转发，触发 DeepSeek CRO 挑战 + AAIA 黑匣子 + 飞书通知）
+# 2. 正式提交至 NUC WF-11（经 :8702 零信任代理转发，触发 DeepSeek CRO 挑战 + AAIA 黑匣子 + 飞书通知）
 python3 p3_research_pipeline/mac_dev_kit/mac_universe_selector.py --mode propose
 
 # 3. 层 2 策略风格适配排序（在已入库合规池中按风格排名）
@@ -129,7 +130,7 @@ cd ~/docker/p3_5_aaia_blackbox
 
 # 整单批准（或加 --approve-symbols EURUSD-ECN,USOUSD 仅批准部分品种）
 python3 05_approve_universe_proposal.py \
-  --proposal-id "<WF-10 返回的 proposal_id>" \
+  --proposal-id "<WF-11 返回的 proposal_id>" \
   --decision approve \
   --reason "认同低相关互补分析，准入 research_only 并启动同源历史K线回补"
 ```

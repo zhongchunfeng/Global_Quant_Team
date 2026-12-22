@@ -15,11 +15,13 @@ DIRS=(
   "p2_n8n_workflows"
   "p3_research_pipeline"
   "p3_5_aaia_blackbox"
+  "p3_6_global_risk_layer"
 )
 
 RSYNC_OPTS=(
   -avz
   --exclude=".DS_Store"
+  --include=".env.example"
   --exclude=".env"
   --exclude=".env.*"
   --exclude="__pycache__/"
