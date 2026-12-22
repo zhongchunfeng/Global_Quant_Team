@@ -1440,7 +1440,14 @@ except urllib.error.HTTPError as e:
         idx = STATIC_DIR / "index.html"
         if not idx.is_file():
             return PlainTextResponse("Frontend not built yet.", status_code=503)
-        return FileResponse(idx)
+        return FileResponse(
+            idx,
+            headers={
+                "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                "Pragma": "no-cache",
+                "Expires": "0",
+            },
+        )
 
     return app
 

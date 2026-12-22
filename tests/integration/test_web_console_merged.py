@@ -228,6 +228,7 @@ class TestWebConsoleMerged(unittest.TestCase):
         self.assertIn('app.js?v=4.3', html)
         self.assertIn("GZipMiddleware", main_src)
         self.assertIn("/api/risk-model/models", main_src)
+        self.assertIn("no-store, no-cache, must-revalidate", main_src, "首页 HTML 必须禁用启发式缓存防止发版后继续命中旧版")
         css = (APP_DIR / "static" / "styles.css").read_text(encoding="utf-8")
         self.assertIn("[hidden]", css)
         self.assertIn("minmax(0, 1fr)", css)
