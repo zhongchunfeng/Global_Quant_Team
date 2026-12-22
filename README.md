@@ -61,3 +61,4 @@ DRY_RUN=1 ./scripts/sync_to_nuc.sh
 - [x] **P3.6（动态标的物选择模块）**：HK 全量目录 + `:8702` 70% IS 隔离与可降级宏观门面 + Mac 5 维打分与 `gemini-4-neon` 提案 + `WF-10` 对抗评审 + `05_approve_universe_proposal.py` + `WF-01 v3`/`WF-02 v3` 全仓去硬编码（详见 [README_Universe_Selection_部署与验收手册.md](./p3_research_pipeline/README_Universe_Selection_部署与验收手册.md)）
 - [ ] **P4（下一阶段）**：HK MT5 Demo (`1404139`, `trade_mode=0`) 受控下单、L1/L2/L3 硬风控、`WF-03/WF-08` 与回测 Swap/跳空成本补齐
 - [ ] **P5（远期）**：经人类 CIO 签字后以 5% 目标资金切入 G6 小资金实盘
+# Global_Quant_Team
