@@ -16,6 +16,7 @@ DIRS=(
   "p3_research_pipeline"
   "p3_5_aaia_blackbox"
   "p3_6_global_risk_layer"
+  "p4_execution_engine"
 )
 
 RSYNC_OPTS=(
