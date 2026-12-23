@@ -455,6 +455,14 @@ class TestWebConsoleExecutionReadonly(unittest.TestCase):
         self.assertNotIn("l1_check", agg_hi)
         self.assertNotIn("l2_check", agg_hi)
         self.assertNotIn("drift_detail", agg_hi)
+        # 4 个外层 json_agg 必须显式指定 ORDER BY，防止 PG 不保序导致 reconciles[0] 误判
+        for expected_agg in (
+            "json_agg(row_to_json(risk_q) ORDER BY CASE WHEN risk_q.scope_key = 'PORTFOLIO' THEN 0 ELSE 1 END, risk_q.scope_key ASC)",
+            "json_agg(row_to_json(intents_q) ORDER BY intents_q.created_at::timestamptz DESC, intents_q.intent_id DESC)",
+            "json_agg(row_to_json(deals_q) ORDER BY deals_q.deal_time::timestamptz DESC, deals_q.deal_ticket::bigint DESC)",
+            "json_agg(row_to_json(rec_q) ORDER BY rec_q.ts::timestamptz DESC, rec_q.reconcile_id DESC)",
+        ):
+            self.assertIn(expected_agg, agg_hi, f"缺少外层 json_agg 显式排序: {expected_agg}")
 
     def test_api_execution_summary_get_only_and_auth_enforced(self) -> None:
         stubs = _build_fastapi_stubs()

@@ -760,7 +760,7 @@ def fetch_p4_execution_summary(settings: Settings, limit: int = 30) -> dict[str,
             created_at::text AS created_at,
             updated_at::text AS updated_at
           FROM exec_intent
-          ORDER BY created_at DESC
+          ORDER BY created_at DESC, intent_id DESC
           LIMIT {safe_limit}
         ),
         deals_q AS (
@@ -783,7 +783,7 @@ def fetch_p4_execution_summary(settings: Settings, limit: int = 30) -> dict[str,
             profit::float8 AS profit,
             deal_time::text AS deal_time
           FROM execution_deals
-          ORDER BY deal_time DESC
+          ORDER BY deal_time DESC, deal_ticket DESC
           LIMIT {safe_limit}
         ),
         tca_q AS (
@@ -805,16 +805,16 @@ def fetch_p4_execution_summary(settings: Settings, limit: int = 30) -> dict[str,
             auto_action,
             resolved
           FROM reconcile_audit
-          ORDER BY ts DESC
+          ORDER BY ts DESC, reconcile_id DESC
           LIMIT {safe_limit}
         )
         SELECT json_build_object(
           'p4_ready', true,
-          'portfolio_risk_states', COALESCE((SELECT json_agg(row_to_json(risk_q)) FROM risk_q), '[]'::json),
-          'recent_intents', COALESCE((SELECT json_agg(row_to_json(intents_q)) FROM intents_q), '[]'::json),
-          'recent_deals', COALESCE((SELECT json_agg(row_to_json(deals_q)) FROM deals_q), '[]'::json),
+          'portfolio_risk_states', COALESCE((SELECT json_agg(row_to_json(risk_q) ORDER BY CASE WHEN risk_q.scope_key = 'PORTFOLIO' THEN 0 ELSE 1 END, risk_q.scope_key ASC) FROM risk_q), '[]'::json),
+          'recent_intents', COALESCE((SELECT json_agg(row_to_json(intents_q) ORDER BY intents_q.created_at::timestamptz DESC, intents_q.intent_id DESC) FROM intents_q), '[]'::json),
+          'recent_deals', COALESCE((SELECT json_agg(row_to_json(deals_q) ORDER BY deals_q.deal_time::timestamptz DESC, deals_q.deal_ticket::bigint DESC) FROM deals_q), '[]'::json),
           'tca_summary', (SELECT row_to_json(tca_q) FROM tca_q),
-          'recent_reconciles', COALESCE((SELECT json_agg(row_to_json(rec_q)) FROM rec_q), '[]'::json)
+          'recent_reconciles', COALESCE((SELECT json_agg(row_to_json(rec_q) ORDER BY rec_q.ts::timestamptz DESC, rec_q.reconcile_id DESC) FROM rec_q), '[]'::json)
         )::text;
         """
         data = run_psql_json(settings, agg_sql)
