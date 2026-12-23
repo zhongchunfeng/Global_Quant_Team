@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import logging
 import os
 import pathlib
 import sys
@@ -200,6 +201,7 @@ class EnterOnceLong(BaseStrategy):
                 "initial_equity": 10000.0,
                 "n_trials": 1,
                 "min_trades": 1,
+                "include_trades": True,
             })
         finally:
             tmpdir.cleanup()
@@ -293,6 +295,7 @@ class HoldShortToGapTP(BaseStrategy):
                 "initial_equity": 10000.0,
                 "n_trials": 1,
                 "min_trades": 1,
+                "include_trades": True,
             })
 
             spec_unk = dict(_base_spec_dict(), swap_long=5.0, swap_short=5.0, swap_mode=99, swap_rollover3days=3)
@@ -397,22 +400,39 @@ class LegacyStrat(BaseStrategy):
             0.02,
         )
 
+    def _load_oos_service_isolated(self, log_dir: str) -> tuple[types.ModuleType, list[logging.Handler]]:
+        qlog = logging.getLogger("quant_backtest_service")
+        before = list(qlog.handlers)
+        mod = _load_bt_module(
+            "test_p4_oos_service",
+            "oos_backtest_service.py",
+            extra_env={"BACKTEST_LOG_DIR": log_dir},
+        )
+        added = [h for h in qlog.handlers if h not in before]
+        return mod, added
+
+    @staticmethod
+    def _cleanup_oos_handlers(handlers: list[logging.Handler]) -> None:
+        qlog = logging.getLogger("quant_backtest_service")
+        for h in handlers:
+            qlog.removeHandler(h)
+            h.close()
+
     def test_fetch_symbol_spec_sql_selects_swap_columns(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            oos_service = _load_bt_module(
-                "test_p4_oos_service",
-                "oos_backtest_service.py",
-                extra_env={"BACKTEST_LOG_DIR": tmp},
-            )
-            captured: list[str] = []
-            fake_row = dict(_base_spec_dict(), swap_long=-18.5, swap_short=6.2, swap_mode=1, swap_rollover3days=3)
+            oos_service, added_handlers = self._load_oos_service_isolated(tmp)
+            try:
+                captured: list[str] = []
+                fake_row = dict(_base_spec_dict(), swap_long=-18.5, swap_short=6.2, swap_mode=1, swap_rollover3days=3)
 
-            def fake_psql(sql: str, psql_vars: dict[str, str] | None = None) -> str:
-                captured.append(sql)
-                return json.dumps(fake_row)
+                def fake_psql(sql: str, psql_vars: dict[str, str] | None = None) -> str:
+                    captured.append(sql)
+                    return json.dumps(fake_row)
 
-            with mock.patch.object(oos_service, "_psql_query", side_effect=fake_psql):
-                spec = oos_service.fetch_symbol_spec("XAUUSD")
+                with mock.patch.object(oos_service, "_psql_query", side_effect=fake_psql):
+                    spec = oos_service.fetch_symbol_spec("XAUUSD")
+            finally:
+                self._cleanup_oos_handlers(added_handlers)
 
         self.assertEqual(len(captured), 1)
         sql = captured[0]
@@ -421,6 +441,281 @@ class LegacyStrat(BaseStrategy):
         self.assertIn("COALESCE(swap_mode, 0) AS swap_mode", sql)
         self.assertIn("COALESCE(swap_rollover3days, 3) AS swap_rollover3days", sql)
         self.assertEqual(spec["swap_mode"], 1)
+
+    def test_reverse_on_gap_bar_does_not_flag_new_position_as_gap_stop(self) -> None:
+        start_ts = _utc_ts(2026, 1, 8, 20)
+        bars: list[dict[str, object]] = [
+            {
+                "time": start_ts + i * 3600,
+                "open": 2600.0,
+                "high": 2602.0,
+                "low": 2598.0,
+                "close": 2600.0,
+                "tick_volume": 500,
+                "spread": 0,
+            }
+            for i in range(26)
+        ]
+        # 周一跳空低开至 2580.0 且点差扩大至 40（半点差 0.20 + 滑点 0.10 = 0.30），
+        # 新空单 entry_exec = 2579.70, sl = 2579.90 < bar.open(2580.0)；
+        # 若误沿用旧 carried_over=True，新空单会在开仓同柱被误判为 stop_loss_gap。
+        mon_ts = _utc_ts(2026, 1, 12, 1)
+        bars.append({
+            "time": mon_ts,
+            "open": 2580.0,
+            "high": 2590.0,
+            "low": 2579.0,
+            "close": 2585.0,
+            "tick_volume": 500,
+            "spread": 40,
+        })
+        for j in range(1, 6):
+            bars.append({
+                "time": mon_ts + j * 3600,
+                "open": 2585.0,
+                "high": 2586.0,
+                "low": 2583.0,
+                "close": 2584.0,
+                "tick_volume": 500,
+                "spread": 0,
+            })
+
+        strategy_code = """
+from strategy_sdk import BaseStrategy, Signal
+
+class ReverseOnGap(BaseStrategy):
+    def on_bar(self, history, spec):
+        if len(history) == 20:
+            return Signal(direction=1, stop_loss_points=5000.0, take_profit_points=0.0, risk_fraction=0.005)
+        if len(history) == 26:
+            return Signal(direction=-1, stop_loss_points=20.0, take_profit_points=0.0, risk_fraction=0.005)
+        return None
+"""
+        tmpdir, strat_path = _write_temp_strategy(strategy_code)
+        try:
+            res = self.engine.run_backtest({
+                "strategy_file": strat_path,
+                "spec": _base_spec_dict(),
+                "bars": bars,
+                "initial_equity": 10000.0,
+                "n_trials": 1,
+                "min_trades": 1,
+                "include_trades": True,
+            })
+        finally:
+            tmpdir.cleanup()
+
+        self.assertEqual(res["gap_stop_count"], 0)
+        self.assertEqual(res["gap_slippage_cost_usd"], 0.0)
+        reasons = [t["reason"] for t in res["trades"]]
+        self.assertEqual(reasons, ["reverse", "stop_loss"])
+        self.assertEqual(res["trades"][1]["gap_slippage_usd"], 0.0)
+
+    def test_gap_stop_loss_takes_priority_over_pending_signal_and_covers_short_gap_sl(self) -> None:
+        start_ts = _utc_ts(2026, 1, 8, 20)
+        base_bars: list[dict[str, object]] = [
+            {
+                "time": start_ts + i * 3600,
+                "open": 2605.0,
+                "high": 2607.0,
+                "low": 2603.0,
+                "close": 2605.0,
+                "tick_volume": 500,
+                "spread": 0,
+            }
+            for i in range(26)
+        ]
+        mon_ts = _utc_ts(2026, 1, 12, 1)
+        bars_down = list(base_bars) + [
+            {
+                "time": mon_ts + j * 3600,
+                "open": 2580.0,
+                "high": 2582.0,
+                "low": 2578.0,
+                "close": 2581.0,
+                "tick_volume": 500,
+                "spread": 0,
+            }
+            for j in range(6)
+        ]
+        bars_up = list(base_bars) + [
+            {
+                "time": mon_ts + j * 3600,
+                "open": 2625.0,
+                "high": 2627.0,
+                "low": 2623.0,
+                "close": 2624.0,
+                "tick_volume": 500,
+                "spread": 0,
+            }
+            for j in range(6)
+        ]
+
+        strat_exit = """
+from strategy_sdk import BaseStrategy, Signal
+
+class ExitOnGap(BaseStrategy):
+    def on_bar(self, history, spec):
+        if len(history) == 20:
+            return Signal(direction=1, stop_loss_points=510.0, take_profit_points=0.0, risk_fraction=0.005)
+        if len(history) == 26:
+            return Signal(direction=0, stop_loss_points=0.0, reason="signal_exit")
+        return None
+"""
+        strat_rev = """
+from strategy_sdk import BaseStrategy, Signal
+
+class ReverseOnSlGap(BaseStrategy):
+    def on_bar(self, history, spec):
+        if len(history) == 20:
+            return Signal(direction=1, stop_loss_points=510.0, take_profit_points=0.0, risk_fraction=0.005)
+        if len(history) == 26:
+            return Signal(direction=-1, stop_loss_points=500.0, take_profit_points=0.0, risk_fraction=0.005)
+        return None
+"""
+        strat_short = """
+from strategy_sdk import BaseStrategy, Signal
+
+class ShortGapSl(BaseStrategy):
+    def on_bar(self, history, spec):
+        if len(history) == 20:
+            return Signal(direction=-1, stop_loss_points=510.0, take_profit_points=0.0, risk_fraction=0.005)
+        return None
+"""
+        d1, p1 = _write_temp_strategy(strat_exit)
+        d2, p2 = _write_temp_strategy(strat_rev)
+        d3, p3 = _write_temp_strategy(strat_short)
+        try:
+            res_exit = self.engine.run_backtest({
+                "strategy_file": p1,
+                "spec": _base_spec_dict(),
+                "bars": bars_down,
+                "initial_equity": 10000.0,
+                "n_trials": 1,
+                "min_trades": 1,
+                "include_trades": True,
+            })
+            res_rev = self.engine.run_backtest({
+                "strategy_file": p2,
+                "spec": _base_spec_dict(),
+                "bars": bars_down,
+                "initial_equity": 10000.0,
+                "n_trials": 1,
+                "min_trades": 1,
+                "include_trades": True,
+            })
+            res_short = self.engine.run_backtest({
+                "strategy_file": p3,
+                "spec": _base_spec_dict(),
+                "bars": bars_up,
+                "initial_equity": 10000.0,
+                "n_trials": 1,
+                "min_trades": 1,
+                "include_trades": True,
+            })
+        finally:
+            d1.cleanup()
+            d2.cleanup()
+            d3.cleanup()
+
+        # 子场景 A：signal_exit 遇到跳空穿仓 SL，必须优先按 stop_loss_gap（2× 滑点）结算
+        self.assertEqual(res_exit["gap_stop_count"], 1)
+        self.assertEqual(res_exit["trades_count"], 1)
+        self.assertEqual(res_exit["trades"][0]["reason"], "stop_loss_gap")
+        self.assertAlmostEqual(res_exit["trades"][0]["exit_price_raw"], 2580.0, places=4)
+        self.assertGreater(res_exit["gap_slippage_cost_usd"], 0.0)
+
+        # 子场景 B：reverse 遇到跳空穿仓 SL，老多单先 stop_loss_gap，新空单正常继续持有至收盘强平
+        self.assertEqual(res_rev["gap_stop_count"], 1)
+        self.assertEqual([t["reason"] for t in res_rev["trades"]], ["stop_loss_gap", "end_of_test"])
+        self.assertGreater(res_rev["trades"][0]["gap_slippage_usd"], 0.0)
+        self.assertEqual(res_rev["trades"][1]["gap_slippage_usd"], 0.0)
+
+        # 子场景 C：空头隔夜跳空高开穿仓 SL，触发 stop_loss_gap 与 2× 滑点
+        self.assertEqual(res_short["gap_stop_count"], 1)
+        self.assertEqual(res_short["trades"][0]["reason"], "stop_loss_gap")
+        self.assertAlmostEqual(res_short["trades"][0]["exit_price_raw"], 2625.0, places=4)
+        self.assertGreater(res_short["gap_slippage_cost_usd"], 0.0)
+
+    def test_default_result_and_log_oos_eval_strip_trades(self) -> None:
+        import base64
+
+        base_ts = _utc_ts(2026, 1, 5, 0)
+        bars = [
+            {
+                "time": base_ts + i * 86400,
+                "open": 2500.0 + i,
+                "high": 2505.0 + i,
+                "low": 2498.0 + i,
+                "close": 2501.0 + i,
+                "tick_volume": 800,
+                "spread": 10,
+            }
+            for i in range(35)
+        ]
+        strategy_code = """
+from strategy_sdk import BaseStrategy, Signal
+
+class SimpleTrade(BaseStrategy):
+    def on_bar(self, history, spec):
+        if len(history) == 5:
+            return Signal(direction=1, stop_loss_points=300.0, take_profit_points=600.0, risk_fraction=0.005)
+        return None
+"""
+        tmpdir, strat_path = _write_temp_strategy(strategy_code)
+        try:
+            default_res = self.engine.run_backtest({
+                "strategy_file": strat_path,
+                "spec": _base_spec_dict(),
+                "bars": bars,
+                "initial_equity": 10000.0,
+                "n_trials": 1,
+                "min_trades": 1,
+            })
+            with_trades = self.engine.run_backtest({
+                "strategy_file": strat_path,
+                "spec": _base_spec_dict(),
+                "bars": bars,
+                "initial_equity": 10000.0,
+                "n_trials": 1,
+                "min_trades": 1,
+                "include_trades": True,
+            })
+        finally:
+            tmpdir.cleanup()
+
+        self.assertNotIn("trades", default_res)
+        self.assertIn("trades", with_trades)
+        self.assertEqual(default_res["trades_count"], len(with_trades["trades"]))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            oos_service, added_handlers = self._load_oos_service_isolated(tmp)
+            try:
+                captured_vars: list[dict[str, str]] = []
+
+                def fake_psql(sql: str, psql_vars: dict[str, str] | None = None) -> str:
+                    if psql_vars:
+                        captured_vars.append(psql_vars)
+                    return ""
+
+                raw_detail = {
+                    "stage": "OOS_GATE",
+                    "trades": [{"reason": "stop_loss"}],
+                    "is_metrics": {"sharpe_annual": 1.2, "trades": [{"reason": "take_profit"}]},
+                    "oos_metrics": {"sharpe_annual": 0.9, "trades": [{"reason": "stop_loss_gap"}]},
+                }
+                with mock.patch.object(oos_service, "_psql_query", side_effect=fake_psql):
+                    oos_service.log_oos_eval("strat_x", "abc123", 1.2, 0.9, 0.75, 0.8, True, raw_detail)
+            finally:
+                self._cleanup_oos_handlers(added_handlers)
+
+        self.assertEqual(len(captured_vars), 1)
+        stored = json.loads(base64.b64decode(captured_vars[0]["detail_b64"]).decode("utf-8"))
+        self.assertNotIn("trades", stored)
+        self.assertNotIn("trades", stored["is_metrics"])
+        self.assertNotIn("trades", stored["oos_metrics"])
+        self.assertEqual(stored["is_metrics"]["sharpe_annual"], 1.2)
+        self.assertEqual(stored["oos_metrics"]["sharpe_annual"], 0.9)
 
 
 if __name__ == "__main__":

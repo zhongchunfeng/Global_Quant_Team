@@ -295,31 +295,44 @@ def _estimate_expected_interval_sec(bars: list[Bar]) -> int:
     return max(int(statistics.median(diffs)), 1)
 
 
+def _check_gap_stop_loss(
+    pos: dict[str, Any],
+    prev_bar: Bar | None,
+    bar: Bar,
+    expected_interval_sec: int,
+    spec: SymbolSpec,
+) -> tuple[float, str, float] | None:
+    """检查隔夜老仓是否在开盘瞬间跳空击穿 SL（优先于 signal_exit / reverse 撮合）。"""
+    if prev_bar is None or pos["entry_time"] >= bar.time:
+        return None
+    if not is_gap_bar(prev_bar, bar, expected_interval_sec, spec):
+        return None
+    direction = pos["direction"]
+    sl = pos["sl"]
+    if (direction == 1 and bar.open <= sl) or (direction == -1 and bar.open >= sl):
+        return bar.open, "stop_loss_gap", 2.0
+    return None
+
+
 def _check_exit_trigger(
     pos: dict[str, Any],
     prev_bar: Bar | None,
     bar: Bar,
     expected_interval_sec: int,
     spec: SymbolSpec,
-    carried_over: bool,
 ) -> tuple[float, str, float] | None:
     """检查开盘跳空穿仓与盘中 SL/TP，返回 (exit_price_raw, reason, slippage_multiplier)。"""
     direction = pos["direction"]
     sl = pos["sl"]
     tp = pos["tp"]
 
-    # 仅对隔夜老仓判定开盘跳空穿仓，避免新开仓误计为跳空
-    if carried_over and prev_bar is not None and is_gap_bar(prev_bar, bar, expected_interval_sec, spec):
-        if direction == 1:
-            if bar.open <= sl:
-                return bar.open, "stop_loss_gap", 2.0
-            if tp > 0 and bar.open >= tp:
-                return bar.open, "take_profit_gap", 1.0
-        else:
-            if bar.open >= sl:
-                return bar.open, "stop_loss_gap", 2.0
-            if tp > 0 and bar.open <= tp:
-                return bar.open, "take_profit_gap", 1.0
+    # 直接以 entry_time < bar.time 区分隔夜老仓与当根新仓，彻底杜绝状态标志陈旧误判
+    gap_sl = _check_gap_stop_loss(pos, prev_bar, bar, expected_interval_sec, spec)
+    if gap_sl is not None:
+        return gap_sl
+    if prev_bar is not None and pos["entry_time"] < bar.time and is_gap_bar(prev_bar, bar, expected_interval_sec, spec):
+        if tp > 0 and ((direction == 1 and bar.open >= tp) or (direction == -1 and bar.open <= tp)):
+            return bar.open, "take_profit_gap", 1.0
 
     # 盘中保守撮合：先止损后止盈
     if direction == 1:
@@ -345,6 +358,7 @@ def run_backtest(payload: dict[str, Any]) -> dict[str, Any]:
     n_trials = int(payload.get("n_trials", 1))
     min_trades = int(payload.get("min_trades", 15))
     rollover_hour_utc = int(payload.get("rollover_hour_utc", 21))
+    include_trades = bool(payload.get("include_trades", False))
     l0_mode = str(payload.get("l0_risk_gate_mode", "off") or "off").strip().lower()
     if l0_mode not in VALID_L0_MODES:
         raise ValueError(f"非法的 l0_risk_gate_mode: {l0_mode}")
@@ -450,7 +464,6 @@ def run_backtest(payload: dict[str, Any]) -> dict[str, Any]:
             bars_with_risk += 1
 
         prev_bar = bars[idx - 1] if idx > 0 else None
-        carried_over = pos is not None
 
         # 0.5 开盘后、任何平仓或盘中止损前先结算跨越日切点的隔夜 Swap
         if pos is not None and prev_bar is not None:
@@ -470,6 +483,14 @@ def run_backtest(payload: dict[str, Any]) -> dict[str, Any]:
                     warn_msg = f"未知 swap_mode={spec.swap_mode}，已启用 Fail-Closed 保守惩罚计息"
                     if warn_msg not in swap_warnings:
                         swap_warnings.append(warn_msg)
+
+        # 0.6 开盘跳空穿仓 SL 抢占优先于待执行 signal_exit / reverse 信号
+        if pos is not None:
+            gap_sl = _check_gap_stop_loss(pos, prev_bar, bar, expected_interval_sec, spec)
+            if gap_sl is not None:
+                exit_raw, exit_reason, slip_mult = gap_sl
+                gap_stop_count += 1
+                close_position(exit_raw, bar.time, exit_reason, bar.spread, slippage_multiplier=slip_mult)
 
         # 1. T+1 开盘撮合上一根收盘后产生的信号
         if pending_signal is not None:
@@ -514,9 +535,9 @@ def run_backtest(payload: dict[str, Any]) -> dict[str, Any]:
                                 "swap_accrued_usd": 0.0,
                             }
 
-        # 2. 跳空穿仓与盘中 SL / TP 保守检查（先止损后止盈）
+        # 2. 跳空穿仓 TP 与盘中 SL / TP 保守检查（先止损后止盈；内部严格校验 entry_time < bar.time）
         if pos is not None:
-            trigger = _check_exit_trigger(pos, prev_bar, bar, expected_interval_sec, spec, carried_over)
+            trigger = _check_exit_trigger(pos, prev_bar, bar, expected_interval_sec, spec)
             if trigger is not None:
                 exit_raw, exit_reason, slip_mult = trigger
                 if exit_reason == "stop_loss_gap":
@@ -603,7 +624,7 @@ def run_backtest(payload: dict[str, Any]) -> dict[str, Any]:
     cost_drag_ratio = (cost_total_usd / gross_pnl_total) if gross_pnl_total > 0 else None
     risk_coverage_pct = round((bars_with_risk / len(bars)) * 100.0, 2) if bars else 0.0
 
-    return {
+    result: dict[str, Any] = {
         "symbol": spec.symbol,
         "asset_class": spec.asset_class,
         "l0_risk_gate_mode": l0_mode,
@@ -633,8 +654,10 @@ def run_backtest(payload: dict[str, Any]) -> dict[str, Any]:
         "rejected_signals": rejected_signals,
         "min_trades_met": trades_count >= min_trades,
         "regime_breakdown": regime_breakdown,
-        "trades": trades,
     }
+    if include_trades:
+        result["trades"] = trades
+    return result
 
 
 def main() -> None:

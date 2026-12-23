@@ -213,6 +213,15 @@ def get_oos_counts(strategy_id: str) -> tuple[int, int]:
     return int(s_cnt), int(total_cnt)
 
 
+def _strip_trades_from_detail(value: Any) -> Any:
+    """防御性剥离任意层级的 trades 全量明细，避免 oos_eval_log.detail JSONB 膨胀。"""
+    if isinstance(value, dict):
+        return {k: _strip_trades_from_detail(v) for k, v in value.items() if k != "trades"}
+    if isinstance(value, list):
+        return [_strip_trades_from_detail(item) for item in value]
+    return value
+
+
 def log_oos_eval(
     strategy_id: str,
     git_commit: str,
@@ -223,7 +232,8 @@ def log_oos_eval(
     passed: bool,
     detail: dict[str, Any],
 ) -> None:
-    detail_b64 = base64.b64encode(json.dumps(detail, ensure_ascii=False).encode("utf-8")).decode("ascii")
+    sanitized_detail = _strip_trades_from_detail(detail)
+    detail_b64 = base64.b64encode(json.dumps(sanitized_detail, ensure_ascii=False).encode("utf-8")).decode("ascii")
     sql = """
     INSERT INTO oos_eval_log (
       strategy_id, git_commit, is_sharpe, oos_sharpe, oos_is_ratio, deflated_sharpe, passed, detail
