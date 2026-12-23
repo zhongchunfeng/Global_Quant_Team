@@ -1,0 +1,1040 @@
+{
+  "name": "WF-03_确定性信号执行流水线_零LLM热路径",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "### WF-03 架构说明与待绑定凭据清单\n- **热路径零 LLM 红线**：严禁挂载任何 LangChain/LLM 节点，严禁调用任何 Hermes 或大模型端点。\n- **端口隔离**：仅调用 NUC `:8704` 执行引擎（`/health`, `/exec/sync-risk-context`, `/exec/evaluate-and-dispatch`），严禁混调行情中继或 L0 风险网关。\n- **导入后需绑定**：\n  1. `Postgres (quant_ops)`\n  2. `Header Auth(Execution Engine :8704)`\n  3. `Header Auth(n8n Webhook Inbound)`\n  4. 环境变量 `FEISHU_WEBHOOK_URL`",
+        "height": 260,
+        "width": 520,
+        "color": 4
+      },
+      "id": "wf03-sticky-overview",
+      "name": "WF03-架构说明与凭据清单",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -120,
+        -280
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### 触发与前置硬风控门禁\n15分钟收盘+20s / `wf03/run-cycle` Webhook -> `/health` -> PG 非 `FROZEN` 且心跳 `<120s` -> `/exec/sync-risk-context`",
+        "height": 180,
+        "width": 720,
+        "color": 5
+      },
+      "id": "wf03-sticky-gate",
+      "name": "WF03-触发与前置风控区",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        440,
+        -240
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### 策略评估、Hex审计与静默过滤\n遍历 `stage='G5'` 策略调用 `/exec/evaluate-and-dispatch`；仅真实开平减仓/拒单/异常推飞书，`noop` 静默。",
+        "height": 180,
+        "width": 760,
+        "color": 6
+      },
+      "id": "wf03-sticky-exec",
+      "name": "WF03-策略评估与审计告警区",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1200,
+        -240
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "20 0,15,30,45 * * * *"
+            }
+          ]
+        }
+      },
+      "id": "wf03-schedule-15m",
+      "name": "每15分钟收盘后20秒触发",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -100,
+        40
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "wf03/run-cycle",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "wf03-webhook-trigger",
+      "name": "手动或链式触发Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -100,
+        240
+      ],
+      "webhookId": "wf03-run-cycle",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "WEBHOOK_HEADER_AUTH_ID",
+          "name": "Header Auth(n8n Webhook Inbound)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const raw = $input.first().json || {};\nconst isWebhook = Boolean(raw.headers || raw.webhookUrl || raw.body !== undefined);\nconst body = (raw.body && typeof raw.body === 'object') ? raw.body : {};\nconst nowTs = Math.floor(Date.now() / 1000);\nconst rawTrace = String(body.trace_id || `wf03-${nowTs}`).replace(/[^A-Za-z0-9_.:-]/g, '_').slice(0, 64);\nconst reqStrategyId = body.strategy_id ? String(body.strategy_id).trim() : '';\n\nreturn [{\n  json: {\n    is_webhook: isWebhook,\n    trigger_source: isWebhook ? 'webhook' : 'schedule',\n    trace_id: rawTrace || `wf03-${nowTs}`,\n    requested_strategy_id: reqStrategyId,\n    now_ts: nowTs\n  }\n}];"
+      },
+      "id": "wf03-init-context",
+      "name": "初始化WF03执行上下文",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        140,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "http://172.17.0.1:8704/health",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "wf03-health-check",
+      "name": "检查执行引擎健康",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        380,
+        140
+      ],
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 3000
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT\n  COALESCE((SELECT status FROM portfolio_risk_state WHERE scope_key = 'PORTFOLIO' LIMIT 1), 'ACTIVE') AS portfolio_status,\n  (SELECT bridge_state FROM account_snapshot ORDER BY ts DESC LIMIT 1) AS bridge_state,\n  (SELECT EXTRACT(EPOCH FROM (now() - ts))::int FROM account_snapshot ORDER BY ts DESC LIMIT 1) AS heartbeat_age_sec;",
+        "options": {}
+      },
+      "id": "wf03-check-pg-gate",
+      "name": "校验全局风控态与心跳120s",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        620,
+        80
+      ],
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "postgres": {
+          "id": "Fx9kGIsIzX41SXx1",
+          "name": "Postgres (quant_ops)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const health = $('检查执行引擎健康').first().json || {};\nconst gate = $input.first().json || {};\nconst reasons = [];\n\nif (String(health.status || '').toLowerCase() !== 'ok') {\n  reasons.push(`EXEC_ENGINE_UNHEALTHY:${health.status || 'unknown'}`);\n}\nconst portfolioStatus = String(gate.portfolio_status || 'ACTIVE').toUpperCase();\nif (portfolioStatus === 'FROZEN') {\n  reasons.push('PORTFOLIO_RISK_STATE_FROZEN');\n}\nconst bridgeState = String(gate.bridge_state || 'UNKNOWN');\nif (bridgeState === 'Frozen') {\n  reasons.push('HK_BRIDGE_STATE_FROZEN');\n}\nconst hbAge = gate.heartbeat_age_sec === null || gate.heartbeat_age_sec === undefined\n  ? null\n  : Number(gate.heartbeat_age_sec);\nif (hbAge === null || Number.isNaN(hbAge) || hbAge >= 120) {\n  reasons.push(`HEARTBEAT_STALE:${hbAge === null ? 'missing' : hbAge + 's'}`);\n}\n\nreturn [{\n  json: {\n    gate_passed: reasons.length === 0,\n    block_reasons: reasons,\n    portfolio_status: portfolioStatus,\n    bridge_state: bridgeState,\n    heartbeat_age_sec: hbAge,\n    http_code: 503,\n    error_message: reasons.join('; ')\n  }\n}];"
+      },
+      "id": "wf03-eval-gate",
+      "name": "前置门禁判定(非FROZEN且心跳<120s)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        860,
+        80
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": "2"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "wf03-cond-gate-ok",
+              "leftValue": "={{ Boolean($json.gate_passed) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "wf03-if-gate",
+      "name": "是否通过前置门禁",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1100,
+        80
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://172.17.0.1:8704/exec/sync-risk-context",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "wf03-sync-risk",
+      "name": "同步L1风控上下文至HK",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1340,
+        20
+      ],
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 3000,
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "EXEC_ENGINE_HEADER_AUTH_ID",
+          "name": "Header Auth(Execution Engine :8704)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT s.strategy_id, s.magic, s.symbols, s.stage\nFROM strategy s\nLEFT JOIN portfolio_risk_state prs\n  ON prs.scope_key = 'STRAT:' || s.strategy_id\nWHERE s.stage = 'G5'\n  AND COALESCE(prs.status, 'ACTIVE') NOT IN ('PAUSED', 'FROZEN')\nORDER BY s.magic ASC NULLS LAST, s.strategy_id ASC;",
+        "options": {}
+      },
+      "id": "wf03-query-g5",
+      "name": "查询G5活跃策略",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1580,
+        -20
+      ],
+      "alwaysOutputData": true,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "postgres": {
+          "id": "Fx9kGIsIzX41SXx1",
+          "name": "Postgres (quant_ops)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const ctx = $('初始化WF03执行上下文').first().json || {};\nconst rows = $input.all().map(x => x.json || {}).filter(r => Boolean(r.strategy_id));\nconst filtered = ctx.requested_strategy_id\n  ? rows.filter(r => String(r.strategy_id) === ctx.requested_strategy_id)\n  : rows;\n\nif (filtered.length === 0) {\n  return [{\n    json: {\n      has_strategies: false,\n      trace_id: ctx.trace_id,\n      trigger_source: ctx.trigger_source,\n      is_webhook: ctx.is_webhook,\n      now_ts: ctx.now_ts\n    }\n  }];\n}\n\nreturn filtered.map(r => ({\n  json: {\n    has_strategies: true,\n    strategy_id: String(r.strategy_id),\n    magic: r.magic,\n    symbols: r.symbols || [],\n    trace_id: `${ctx.trace_id}-${String(r.strategy_id)}`.replace(/[^A-Za-z0-9_.:-]/g, '_').slice(0, 64),\n    now_ts: ctx.now_ts\n  }\n}));"
+      },
+      "id": "wf03-build-tasks",
+      "name": "构造逐策略执行任务",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1820,
+        -60
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": "2"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "wf03-cond-has-strat",
+              "leftValue": "={{ Boolean($json.has_strategies) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "wf03-if-strategies",
+      "name": "是否存在待评估G5策略",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2060,
+        -60
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://172.17.0.1:8704/exec/evaluate-and-dispatch",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ strategy_id: $json.strategy_id, trace_id: $json.trace_id, now_ts: $json.now_ts }) }}",
+        "options": {
+          "timeout": 60000,
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 200
+            }
+          }
+        }
+      },
+      "id": "wf03-eval-dispatch",
+      "name": "调用执行引擎评估并下单",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2320,
+        -120
+      ],
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "EXEC_ENGINE_HEADER_AUTH_ID",
+          "name": "Header Auth(Execution Engine :8704)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const ctx = $('初始化WF03执行上下文').first().json || {};\nconst tasks = $('构造逐策略执行任务').all().map(x => x.json || {});\nconst responses = $input.all().map(x => x.json || {});\nconst toHex = (s) => Array.from(new TextEncoder().encode(s), b => b.toString(16).padStart(2, '0')).join('');\n\nconst TRADE_ACTIONS = new Set(['open', 'add', 'reduce', 'close', 'reverse']);\nconst notifiable = [];\nconst summaryRows = [];\n\nfor (let i = 0; i < responses.length; i++) {\n  const r = responses[i] || {};\n  const t = tasks[i] || {};\n  const sid = String(r.strategy_id || t.strategy_id || 'unknown');\n  const action = String(r.action || '');\n  const status = String(r.status || '');\n  const hkStatus = String(r.hk_status || '');\n  const reason = String(r.reason || '');\n  const isNoop = action === 'noop' || reason === 'NO_DELTA';\n  const isP0 = status === 'emergency_closed' || hkStatus === 'EMERGENCY_CLOSE_FAILED';\n  const isRealTrade = !isNoop && (TRADE_ACTIONS.has(action) || status === 'filled' || status === 'partial');\n  const isRejectOrErr = !isNoop && r.ok === false;\n\n  const row = {\n    strategy_id: sid,\n    ok: Boolean(r.ok),\n    action: action || 'none',\n    status: status || 'unknown',\n    hk_status: hkStatus,\n    reason,\n    intent_id: r.intent_id || null,\n    l0_source: r.l0_source || null\n  };\n  summaryRows.push(row);\n\n  if (isP0 || isRealTrade || isRejectOrErr) {\n    notifiable.push({\n      ...row,\n      severity: isP0 ? 'P0' : (isRejectOrErr ? 'REJECT' : 'EXEC')\n    });\n  }\n}\n\nconst shouldNotify = notifiable.length > 0;\nconst feishuLines = notifiable.map(n => {\n  const prefix = n.severity === 'P0' ? '🚨 [P0]' : (n.severity === 'REJECT' ? '⚠️ [风控拒单]' : '📈 [交易执行]');\n  return `${prefix} 策略=${n.strategy_id} | 动作=${n.action} | 状态=${n.status} | 原因=${n.reason || '-'} | intent=${n.intent_id || '-'}`;\n});\n\nconst feishuText = shouldNotify\n  ? [\n      `⚡ [WF-03 信号执行回执] Trace=${ctx.trace_id} | 触发=${ctx.trigger_source}`,\n      ...feishuLines\n    ].join('\\n')\n  : '';\n\nconst auditDetail = {\n  workflow: 'WF-03',\n  trace_id: ctx.trace_id,\n  trigger_source: ctx.trigger_source,\n  evaluated_count: summaryRows.length,\n  notifiable_count: notifiable.length,\n  results: summaryRows\n};\n\nreturn [{\n  json: {\n    is_webhook: Boolean(ctx.is_webhook),\n    trace_id: ctx.trace_id,\n    trigger_source: ctx.trigger_source,\n    evaluated_count: summaryRows.length,\n    notifiable_count: notifiable.length,\n    should_notify: shouldNotify,\n    results: summaryRows,\n    audit_hex: toHex(JSON.stringify(auditDetail)),\n    feishu_text: feishuText\n  }\n}];"
+      },
+      "id": "wf03-summarize-results",
+      "name": "汇总执行结果与飞书静默判定",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2580,
+        -180
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO audit_log (actor, action, strategy_id, detail)\nVALUES ('wf03_pipeline', 'WF03_EXECUTION_CYCLE', NULL, convert_from(decode($1, 'hex'), 'UTF8')::jsonb)\nRETURNING id, ts;",
+        "options": {
+          "queryReplacement": "={{ $json.audit_hex }}"
+        }
+      },
+      "id": "wf03-audit-success",
+      "name": "Hex Guard写入WF03审计",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        2820,
+        -180
+      ],
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "postgres": {
+          "id": "Fx9kGIsIzX41SXx1",
+          "name": "Postgres (quant_ops)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": "2"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "wf03-cond-notify",
+              "leftValue": "={{ Boolean($('汇总执行结果与飞书静默判定').first().json.should_notify) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "wf03-if-notify",
+      "name": "是否需要推送飞书",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        3060,
+        -180
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.FEISHU_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ msg_type: \"text\", content: { text: $('汇总执行结果与飞书静默判定').first().json.feishu_text } }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "wf03-feishu-exec",
+      "name": "推送飞书WF03执行回执",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3300,
+        -240
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": "2"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "wf03-cond-webhook-ok",
+              "leftValue": "={{ Boolean($('初始化WF03执行上下文').first().json.is_webhook) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "wf03-if-webhook-ok",
+      "name": "是否Webhook触发(正常)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        3560,
+        -180
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: true, trace_id: $('汇总执行结果与飞书静默判定').first().json.trace_id, evaluated_count: $('汇总执行结果与飞书静默判定').first().json.evaluated_count, notifiable_count: $('汇总执行结果与飞书静默判定').first().json.notifiable_count, results: $('汇总执行结果与飞书静默判定').first().json.results } }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "wf03-respond-ok",
+      "name": "返回WF03成功JSON",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        3820,
+        -180
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const ctx = $('初始化WF03执行上下文').first().json || {};\nconst toHex = (s) => Array.from(new TextEncoder().encode(s), b => b.toString(16).padStart(2, '0')).join('');\nconst auditDetail = {\n  workflow: 'WF-03',\n  trace_id: ctx.trace_id,\n  trigger_source: ctx.trigger_source,\n  evaluated_count: 0,\n  notifiable_count: 0,\n  results: [],\n  note: 'no_active_g5_strategies'\n};\nreturn [{\n  json: {\n    is_webhook: Boolean(ctx.is_webhook),\n    trace_id: ctx.trace_id,\n    audit_hex: toHex(JSON.stringify(auditDetail))\n  }\n}];"
+      },
+      "id": "wf03-empty-summary",
+      "name": "汇总空策略执行审计",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2320,
+        60
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO audit_log (actor, action, strategy_id, detail)\nVALUES ('wf03_pipeline', 'WF03_EXECUTION_CYCLE_EMPTY', NULL, convert_from(decode($1, 'hex'), 'UTF8')::jsonb)\nRETURNING id, ts;",
+        "options": {
+          "queryReplacement": "={{ $json.audit_hex }}"
+        }
+      },
+      "id": "wf03-audit-empty",
+      "name": "Hex Guard写入WF03空跑审计",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        2580,
+        60
+      ],
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "postgres": {
+          "id": "Fx9kGIsIzX41SXx1",
+          "name": "Postgres (quant_ops)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": "2"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "wf03-cond-webhook-empty",
+              "leftValue": "={{ Boolean($('初始化WF03执行上下文').first().json.is_webhook) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "wf03-if-webhook-empty",
+      "name": "是否Webhook触发(空策略)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2820,
+        60
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: true, trace_id: $('汇总空策略执行审计').first().json.trace_id, evaluated_count: 0, results: [], message: 'No active G5 strategies' } }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "wf03-respond-empty-ok",
+      "name": "返回WF03空策略200JSON",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        3060,
+        60
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const ctx = $('初始化WF03执行上下文').first().json || {};\nconst items = $input.all().map(x => x.json || {});\nconst first = items[0] || {};\nconst toHex = (s) => Array.from(new TextEncoder().encode(s), b => b.toString(16).padStart(2, '0')).join('');\n\nconst msgs = items\n  .map(it => it.error_message || it.error?.message || it.message || (Array.isArray(it.block_reasons) ? it.block_reasons.join(';') : ''))\n  .filter(Boolean);\nconst errSummary = msgs.join(' | ').slice(0, 400) || 'WF03_EXECUTION_OR_GATE_FAILED';\nconst isGateBlock = Array.isArray(first.block_reasons) && first.block_reasons.length > 0;\nconst errorCode = isGateBlock ? 'precheck_gate_blocked' : 'execution_engine_error';\n\nconst auditDetail = {\n  workflow: 'WF-03',\n  trace_id: ctx.trace_id,\n  trigger_source: ctx.trigger_source,\n  error_code: errorCode,\n  error: errSummary\n};\n\nconst feishuText = [\n  isGateBlock ? '⛔ [WF-03 前置风控门禁阻断]' : '🚨 [WF-03 执行引擎异常告警]',\n  `Trace: ${ctx.trace_id} | 触发: ${ctx.trigger_source}`,\n  `详情: ${errSummary}`\n].join('\\n');\n\nreturn [{\n  json: {\n    is_webhook: Boolean(ctx.is_webhook),\n    trace_id: ctx.trace_id,\n    error_code: errorCode,\n    error_message: errSummary,\n    audit_hex: toHex(JSON.stringify(auditDetail)),\n    feishu_text: feishuText\n  }\n}];"
+      },
+      "id": "wf03-pack-error",
+      "name": "构造WF03异常审计载荷",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2580,
+        280
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO audit_log (actor, action, strategy_id, detail)\nVALUES ('wf03_pipeline', 'WF03_EXECUTION_FAILED', NULL, convert_from(decode($1, 'hex'), 'UTF8')::jsonb)\nRETURNING id, ts;",
+        "options": {
+          "queryReplacement": "={{ $json.audit_hex }}"
+        }
+      },
+      "id": "wf03-audit-error",
+      "name": "Hex Guard写入WF03异常审计",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        2820,
+        280
+      ],
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "postgres": {
+          "id": "Fx9kGIsIzX41SXx1",
+          "name": "Postgres (quant_ops)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.FEISHU_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ msg_type: \"text\", content: { text: $('构造WF03异常审计载荷').first().json.feishu_text } }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "wf03-feishu-error",
+      "name": "推送飞书WF03异常告警",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3060,
+        280
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": "2"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "wf03-cond-webhook-err",
+              "leftValue": "={{ Boolean($('初始化WF03执行上下文').first().json.is_webhook) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "wf03-if-webhook-err",
+      "name": "是否Webhook触发(异常)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        3300,
+        280
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: false, error: $('构造WF03异常审计载荷').first().json.error_code, message: $('构造WF03异常审计载荷').first().json.error_message, trace_id: $('构造WF03异常审计载荷').first().json.trace_id } }}",
+        "options": {
+          "responseCode": 502
+        }
+      },
+      "id": "wf03-respond-error",
+      "name": "返回WF03异常JSON",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        3560,
+        280
+      ]
+    }
+  ],
+  "connections": {
+    "每15分钟收盘后20秒触发": {
+      "main": [
+        [
+          {
+            "node": "初始化WF03执行上下文",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "手动或链式触发Webhook": {
+      "main": [
+        [
+          {
+            "node": "初始化WF03执行上下文",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "初始化WF03执行上下文": {
+      "main": [
+        [
+          {
+            "node": "检查执行引擎健康",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "检查执行引擎健康": {
+      "main": [
+        [
+          {
+            "node": "校验全局风控态与心跳120s",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "构造WF03异常审计载荷",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "校验全局风控态与心跳120s": {
+      "main": [
+        [
+          {
+            "node": "前置门禁判定(非FROZEN且心跳<120s)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "构造WF03异常审计载荷",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "前置门禁判定(非FROZEN且心跳<120s)": {
+      "main": [
+        [
+          {
+            "node": "是否通过前置门禁",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "是否通过前置门禁": {
+      "main": [
+        [
+          {
+            "node": "同步L1风控上下文至HK",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "构造WF03异常审计载荷",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "同步L1风控上下文至HK": {
+      "main": [
+        [
+          {
+            "node": "查询G5活跃策略",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "构造WF03异常审计载荷",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "查询G5活跃策略": {
+      "main": [
+        [
+          {
+            "node": "构造逐策略执行任务",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "构造WF03异常审计载荷",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "构造逐策略执行任务": {
+      "main": [
+        [
+          {
+            "node": "是否存在待评估G5策略",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "是否存在待评估G5策略": {
+      "main": [
+        [
+          {
+            "node": "调用执行引擎评估并下单",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "汇总空策略执行审计",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "调用执行引擎评估并下单": {
+      "main": [
+        [
+          {
+            "node": "汇总执行结果与飞书静默判定",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "构造WF03异常审计载荷",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "汇总执行结果与飞书静默判定": {
+      "main": [
+        [
+          {
+            "node": "Hex Guard写入WF03审计",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Hex Guard写入WF03审计": {
+      "main": [
+        [
+          {
+            "node": "是否需要推送飞书",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "是否需要推送飞书",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "是否需要推送飞书": {
+      "main": [
+        [
+          {
+            "node": "推送飞书WF03执行回执",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "是否Webhook触发(正常)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "推送飞书WF03执行回执": {
+      "main": [
+        [
+          {
+            "node": "是否Webhook触发(正常)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "是否Webhook触发(正常)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "是否Webhook触发(正常)": {
+      "main": [
+        [
+          {
+            "node": "返回WF03成功JSON",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "汇总空策略执行审计": {
+      "main": [
+        [
+          {
+            "node": "Hex Guard写入WF03空跑审计",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Hex Guard写入WF03空跑审计": {
+      "main": [
+        [
+          {
+            "node": "是否Webhook触发(空策略)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "是否Webhook触发(空策略)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "是否Webhook触发(空策略)": {
+      "main": [
+        [
+          {
+            "node": "返回WF03空策略200JSON",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "构造WF03异常审计载荷": {
+      "main": [
+        [
+          {
+            "node": "Hex Guard写入WF03异常审计",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Hex Guard写入WF03异常审计": {
+      "main": [
+        [
+          {
+            "node": "推送飞书WF03异常告警",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "推送飞书WF03异常告警",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "推送飞书WF03异常告警": {
+      "main": [
+        [
+          {
+            "node": "是否Webhook触发(异常)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "是否Webhook触发(异常)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "是否Webhook触发(异常)": {
+      "main": [
+        [
+          {
+            "node": "返回WF03异常JSON",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Shanghai",
+    "availableInMCP": true
+  }
+}

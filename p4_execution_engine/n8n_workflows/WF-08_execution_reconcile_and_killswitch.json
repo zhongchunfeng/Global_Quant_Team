@@ -1,0 +1,894 @@
+{
+  "name": "WF-08_三向对账TCA与人工KillSwitch工作流",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "### WF-08 架构说明与待绑定凭据清单\n- **热路径零 LLM 红线**：全程确定性对账与紧急熔断，严禁包含任何 LangChain/LLM 节点或调用任何 Hermes/大模型端点。\n- **端口隔离**：仅调用 NUC `:8704` 执行引擎（`/exec/reconcile`, `/exec/kill-switch`），绝不混调行情中继或 L0 风险网关。\n- **导入后需绑定**：\n  1. `Postgres (quant_ops)`\n  2. `Header Auth(Execution Engine :8704)`\n  3. `Header Auth(n8n Webhook Inbound)`\n  4. 环境变量 `FEISHU_WEBHOOK_URL`",
+        "height": 260,
+        "width": 540,
+        "color": 4
+      },
+      "id": "wf08-sticky-overview",
+      "name": "WF08-架构说明与凭据清单",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -140,
+        -320
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### 通道A：每 5 分钟三向对账 + 15 分钟告警冷却\n- P0 事故（`naked_sl_count > 0`、自动冻结、`EMERGENCY_CLOSE_FAILED`、实盘越界）**绕过冷却立即直推**。\n- 非致死 drift / orphan 异常内置 **15 分钟**同类冷却防风暴。",
+        "height": 180,
+        "width": 780,
+        "color": 5
+      },
+      "id": "wf08-sticky-reconcile",
+      "name": "WF08-定时三向对账区",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        440,
+        -280
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### 通道B：强鉴权 Kill Switch Webhook (`wf08/kill-switch`)\n- 必填：`scope` (`magic|symbol|all`), `mode` (`freeze_only|flatten_and_freeze`), `reason`, `operator`\n- 缺参返回 `400`；成功返回 `200` 并直推飞书 P0 广播；失败返回 `502` 并直推飞书 P0 告警。",
+        "height": 180,
+        "width": 780,
+        "color": 3
+      },
+      "id": "wf08-sticky-killswitch",
+      "name": "WF08-人工KillSwitch区",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -140,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 5
+            }
+          ]
+        }
+      },
+      "id": "wf08-schedule-5m",
+      "name": "每5分钟触发对账",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -100,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://172.17.0.1:8704/exec/reconcile",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={}",
+        "options": {
+          "timeout": 45000
+        }
+      },
+      "id": "wf08-call-reconcile",
+      "name": "调用执行引擎三向对账",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        160,
+        0
+      ],
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 3000,
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "EXEC_ENGINE_HEADER_AUTH_ID",
+          "name": "Header Auth(Execution Engine :8704)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const staticData = $getWorkflowStaticData('global');\nconst now = Date.now();\nconst COOLDOWN_MS = 15 * 60 * 1000;\nconst r = $input.first().json || {};\nconst toHex = (s) => Array.from(new TextEncoder().encode(s), b => b.toString(16).padStart(2, '0')).join('');\n\nconst reconcileId = String(r.reconcile_id || `rec-${Math.floor(now / 1000)}`);\nconst driftCount = Number(r.drift_count || 0);\nconst nakedSlCount = Number(r.naked_sl_count || 0);\nconst orphanCount = Number(r.orphan_count || 0);\nconst dealsIngested = Number(r.deals_ingested || 0);\nconst autoActions = Array.isArray(r.auto_actions) ? r.auto_actions.map(String) : [];\nconst rawStr = JSON.stringify(r);\n\nconst isLiveBreach = /LIVE_ACCOUNT_BREACH|REAL_ACCOUNT_DETECTED/i.test(rawStr);\nconst isEmergencyFailed = /EMERGENCY_CLOSE_FAILED/i.test(rawStr);\nconst hasFreezeOrKill = autoActions.some(a => /freeze|kill_switch|emergency_close/i.test(a));\nconst isP0 = nakedSlCount > 0 || hasFreezeOrKill || isEmergencyFailed || isLiveBreach;\nconst isWarn = !isP0 && (driftCount > 0 || orphanCount > 0);\n\nlet shouldAlert = false;\nlet alertLevel = 'NONE';\nlet feishuText = '';\n\nif (isP0) {\n  // P0 事故（裸奔单/强平失败/自动冻结/实盘越界）绕过 15 分钟冷却，立即直推飞书\n  shouldAlert = true;\n  alertLevel = 'P0';\n  staticData.lastReconcileAlertKey = `P0:${nakedSlCount}:${autoActions.join(',')}`;\n  staticData.lastReconcileAlertTs = now;\n  feishuText = [\n    `🚨 [WF-08 三向对账 P0 事故] reconcile_id=${reconcileId}`,\n    `裸奔无SL持仓=${nakedSlCount} | 仓位漂移=${driftCount} | 孤儿单=${orphanCount}`,\n    `自动处置=${autoActions.join(', ') || 'none'}`,\n    `实盘越界=${isLiveBreach} | 强平失败=${isEmergencyFailed}`,\n    `（P0 事件绕过冷却立即直推，请立即核查 HK/NUC 状态）`\n  ].join('\\n');\n} else if (isWarn) {\n  const warnKey = `WARN:drift=${driftCount}:orphan=${orphanCount}`;\n  const prevKey = String(staticData.lastReconcileAlertKey || '');\n  const prevTs = Number(staticData.lastReconcileAlertTs || 0);\n  if (warnKey !== prevKey || (now - prevTs) >= COOLDOWN_MS) {\n    shouldAlert = true;\n    alertLevel = 'WARN';\n    staticData.lastReconcileAlertKey = warnKey;\n    staticData.lastReconcileAlertTs = now;\n    feishuText = [\n      `⚠️ [WF-08 三向对账告警] reconcile_id=${reconcileId}`,\n      `仓位漂移=${driftCount} | 孤儿单=${orphanCount} | 裸奔无SL=${nakedSlCount}`,\n      `新入库成交=${dealsIngested} | 自动处置=${autoActions.join(', ') || 'none'}`,\n      `（非致死异常同类告警 15 分钟内最多提醒 1 次）`\n    ].join('\\n');\n  } else {\n    alertLevel = 'WARN_COOLDOWN_SUPPRESSED';\n  }\n} else if (staticData.lastReconcileAlertKey) {\n  const prev = staticData.lastReconcileAlertKey;\n  staticData.lastReconcileAlertKey = '';\n  staticData.lastReconcileAlertTs = 0;\n  shouldAlert = true;\n  alertLevel = 'RECOVERY';\n  feishuText = `✅ [WF-08 三向对账恢复正常] 已从 (${prev}) 恢复一致 (reconcile_id=${reconcileId}, deals=${dealsIngested})`;\n}\n\nconst auditDetail = {\n  workflow: 'WF-08',\n  reconcile_id: reconcileId,\n  drift_count: driftCount,\n  naked_sl_count: nakedSlCount,\n  orphan_count: orphanCount,\n  deals_ingested: dealsIngested,\n  auto_actions: autoActions,\n  alert_level: alertLevel,\n  should_alert: shouldAlert\n};\n\nreturn [{\n  json: {\n    reconcile_id: reconcileId,\n    alert_level: alertLevel,\n    should_alert: shouldAlert,\n    feishu_text: feishuText,\n    audit_hex: toHex(JSON.stringify(auditDetail))\n  }\n}];"
+      },
+      "id": "wf08-classify-reconcile",
+      "name": "对账结果分级与15分钟冷却判定",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        420,
+        -60
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO audit_log (actor, action, strategy_id, detail)\nVALUES ('wf08_reconciler', 'WF08_RECONCILE_CYCLE', NULL, convert_from(decode($1, 'hex'), 'UTF8')::jsonb)\nRETURNING id, ts;",
+        "options": {
+          "queryReplacement": "={{ $json.audit_hex }}"
+        }
+      },
+      "id": "wf08-audit-reconcile",
+      "name": "Hex Guard写入WF08对账审计",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        680,
+        -60
+      ],
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "postgres": {
+          "id": "Fx9kGIsIzX41SXx1",
+          "name": "Postgres (quant_ops)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": "2"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "wf08-cond-rec-alert",
+              "leftValue": "={{ Boolean($('对账结果分级与15分钟冷却判定').first().json.should_alert) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "wf08-if-rec-alert",
+      "name": "是否需要推送WF08对账告警",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        940,
+        -60
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.FEISHU_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ msg_type: \"text\", content: { text: $('对账结果分级与15分钟冷却判定').first().json.feishu_text } }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "wf08-feishu-reconcile",
+      "name": "推送飞书WF08对账告警",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1200,
+        -60
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const staticData = $getWorkflowStaticData('global');\nconst now = Date.now();\nconst COOLDOWN_MS = 15 * 60 * 1000;\nconst raw = $input.first().json || {};\nconst errMsg = String(raw.error?.message || raw.message || JSON.stringify(raw)).slice(0, 300);\nconst toHex = (s) => Array.from(new TextEncoder().encode(s), b => b.toString(16).padStart(2, '0')).join('');\n\nconst errKey = `RECONCILE_HTTP_ERROR:${errMsg.slice(0, 80)}`;\nconst prevKey = String(staticData.lastReconcileErrKey || '');\nconst prevTs = Number(staticData.lastReconcileErrTs || 0);\nconst shouldAlert = errKey !== prevKey || (now - prevTs) >= COOLDOWN_MS;\nif (shouldAlert) {\n  staticData.lastReconcileErrKey = errKey;\n  staticData.lastReconcileErrTs = now;\n}\n\nconst auditDetail = {\n  workflow: 'WF-08',\n  error: errMsg,\n  should_alert: shouldAlert\n};\n\nreturn [{\n  json: {\n    should_alert: shouldAlert,\n    feishu_text: `🚨 [WF-08 对账引擎通信失败] 无法调用 :8704/exec/reconcile\\n错误: ${errMsg}\\n(同类故障 15 分钟内最多提醒 1 次)`,\n    audit_hex: toHex(JSON.stringify(auditDetail))\n  }\n}];"
+      },
+      "id": "wf08-rec-err-cooldown",
+      "name": "对账接口异常冷却判定",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        420,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO audit_log (actor, action, strategy_id, detail)\nVALUES ('wf08_reconciler', 'WF08_RECONCILE_FAILED', NULL, convert_from(decode($1, 'hex'), 'UTF8')::jsonb)\nRETURNING id, ts;",
+        "options": {
+          "queryReplacement": "={{ $json.audit_hex }}"
+        }
+      },
+      "id": "wf08-audit-rec-err",
+      "name": "Hex Guard写入WF08对账异常审计",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        680,
+        140
+      ],
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "postgres": {
+          "id": "Fx9kGIsIzX41SXx1",
+          "name": "Postgres (quant_ops)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": "2"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "wf08-cond-rec-err-alert",
+              "leftValue": "={{ Boolean($('对账接口异常冷却判定').first().json.should_alert) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "wf08-if-rec-err-alert",
+      "name": "是否推送对账接口故障告警",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        940,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.FEISHU_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ msg_type: \"text\", content: { text: $('对账接口异常冷却判定').first().json.feishu_text } }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "wf08-feishu-rec-err",
+      "name": "推送飞书WF08对账故障告警",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1200,
+        140
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "wf08/kill-switch",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "wf08-webhook-ks",
+      "name": "接收Kill Switch紧急指令Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -100,
+        560
+      ],
+      "webhookId": "wf08-kill-switch",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "WEBHOOK_HEADER_AUTH_ID",
+          "name": "Header Auth(n8n Webhook Inbound)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const raw = $input.first().json || {};\nconst body = (raw.body && typeof raw.body === 'object') ? raw.body : raw;\nconst errors = [];\n\nconst scope = String(body.scope || '').trim().toLowerCase();\nconst mode = String(body.mode || '').trim().toLowerCase();\nconst reason = String(body.reason || '').trim();\nconst operator = String(body.operator || '').trim();\n\nif (!['magic', 'symbol', 'all'].includes(scope)) {\n  errors.push(\"scope 必填且必须为 'magic' | 'symbol' | 'all'\");\n}\nif (!['freeze_only', 'flatten_and_freeze'].includes(mode)) {\n  errors.push(\"mode 必填且必须为 'freeze_only' | 'flatten_and_freeze'\");\n}\nif (!reason) {\n  errors.push('reason 必填且不能为空');\n}\nif (!operator) {\n  errors.push('operator 必填且不能为空');\n}\n\nlet magic = null;\nif (scope === 'magic') {\n  const m = Number(body.magic);\n  if (!Number.isInteger(m) || m <= 0) {\n    errors.push('scope=magic 时必须提供正整数 magic');\n  } else {\n    magic = m;\n  }\n}\n\nlet symbol = null;\nif (scope === 'symbol') {\n  symbol = String(body.symbol || '').trim();\n  if (!symbol) {\n    errors.push('scope=symbol 时必须提供非空 symbol');\n  }\n}\n\nreturn [{\n  json: {\n    valid: errors.length === 0,\n    errors,\n    payload: {\n      scope,\n      mode,\n      reason: reason.slice(0, 128),\n      operator: operator.slice(0, 64),\n      magic,\n      symbol,\n      strategy_id: body.strategy_id ? String(body.strategy_id).trim() : null\n    }\n  }\n}];"
+      },
+      "id": "wf08-validate-ks",
+      "name": "校验Kill Switch入参",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        160,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": "2"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "wf08-cond-ks-valid",
+              "leftValue": "={{ Boolean($json.valid) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "wf08-if-ks-valid",
+      "name": "Kill Switch参数是否合法",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        420,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: false, error: 'validation_error', message: 'Kill Switch 请求参数校验失败', details: $json.errors, required_schema: { scope: 'magic|symbol|all', mode: 'freeze_only|flatten_and_freeze', reason: 'string', operator: 'string' } } }}",
+        "options": {
+          "responseCode": 400
+        }
+      },
+      "id": "wf08-respond-ks-400",
+      "name": "返回Kill Switch参数错误400",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        680,
+        740
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://172.17.0.1:8704/exec/kill-switch",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.payload) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "wf08-call-ks",
+      "name": "调用执行引擎Kill Switch",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        680,
+        500
+      ],
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "EXEC_ENGINE_HEADER_AUTH_ID",
+          "name": "Header Auth(Execution Engine :8704)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const req = $('校验Kill Switch入参').first().json.payload || {};\nconst resp = $input.first().json || {};\nconst toHex = (s) => Array.from(new TextEncoder().encode(s), b => b.toString(16).padStart(2, '0')).join('');\n\nconst ok = Boolean(resp.ok);\nconst auditDetail = {\n  workflow: 'WF-08',\n  channel: 'webhook_kill_switch',\n  request: req,\n  engine_response: resp,\n  ok\n};\n\n// Kill Switch 为最高优先级 P0 指令，无视任何冷却立即直推飞书广播\nconst feishuText = [\n  ok ? '🛑 [P0 人工紧急熔断已生效 · Kill Switch]' : '🚨 [P0 人工紧急熔断返回异常 · Kill Switch]',\n  `操作员: ${req.operator} | 范围: ${req.scope} | 模式: ${req.mode}`,\n  `目标: magic=${req.magic ?? '-'} symbol=${req.symbol ?? '-'} strategy=${req.strategy_id ?? '-'}`,\n  `原因: ${req.reason}`,\n  `执行引擎回执: ok=${ok}, http_status=${resp.http_status ?? '-'}`\n].join('\\n');\n\nreturn [{\n  json: {\n    ok,\n    request: req,\n    engine_response: resp,\n    audit_hex: toHex(JSON.stringify(auditDetail)),\n    feishu_text: feishuText\n  }\n}];"
+      },
+      "id": "wf08-pack-ks-ok",
+      "name": "编码Kill Switch P0广播与Hex审计",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        940,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO audit_log (actor, action, strategy_id, detail)\nVALUES ('wf08_kill_switch', 'WF08_KILL_SWITCH_WEBHOOK', NULL, convert_from(decode($1, 'hex'), 'UTF8')::jsonb)\nRETURNING id, ts;",
+        "options": {
+          "queryReplacement": "={{ $json.audit_hex }}"
+        }
+      },
+      "id": "wf08-audit-ks-ok",
+      "name": "Hex Guard写入Kill Switch审计",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1200,
+        420
+      ],
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "postgres": {
+          "id": "Fx9kGIsIzX41SXx1",
+          "name": "Postgres (quant_ops)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.FEISHU_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ msg_type: \"text\", content: { text: $('编码Kill Switch P0广播与Hex审计').first().json.feishu_text } }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "wf08-feishu-ks-ok",
+      "name": "推送飞书Kill Switch P0广播",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1460,
+        420
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": "2"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "wf08-cond-ks-exec-ok",
+              "leftValue": "={{ Boolean($('编码Kill Switch P0广播与Hex审计').first().json.ok) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "wf08-if-ks-exec-ok",
+      "name": "Kill Switch后端是否成功",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1720,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: true, scope: $('编码Kill Switch P0广播与Hex审计').first().json.request.scope, mode: $('编码Kill Switch P0广播与Hex审计').first().json.request.mode, operator: $('编码Kill Switch P0广播与Hex审计').first().json.request.operator, engine_response: $('编码Kill Switch P0广播与Hex审计').first().json.engine_response } }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "wf08-respond-ks-200",
+      "name": "返回Kill Switch成功200",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1980,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const req = $('校验Kill Switch入参').first().json.payload || {};\nconst raw = $input.first().json || {};\nconst errMsg = String(raw.error?.message || raw.message || JSON.stringify(raw)).slice(0, 300);\nconst toHex = (s) => Array.from(new TextEncoder().encode(s), b => b.toString(16).padStart(2, '0')).join('');\n\nconst auditDetail = {\n  workflow: 'WF-08',\n  channel: 'webhook_kill_switch',\n  request: req,\n  error: errMsg,\n  ok: false\n};\n\nconst feishuText = [\n  '🚨 [P0 紧急告警] Kill Switch 下发至 :8704 失败！需立即人工介入！',\n  `操作员: ${req.operator} | 范围: ${req.scope} | 模式: ${req.mode}`,\n  `原因: ${req.reason}`,\n  `错误: ${errMsg}`\n].join('\\n');\n\nreturn [{\n  json: {\n    error_message: errMsg,\n    audit_hex: toHex(JSON.stringify(auditDetail)),\n    feishu_text: feishuText\n  }\n}];"
+      },
+      "id": "wf08-pack-ks-err",
+      "name": "编码Kill Switch失败审计与P0告警",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        940,
+        640
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO audit_log (actor, action, strategy_id, detail)\nVALUES ('wf08_kill_switch', 'WF08_KILL_SWITCH_FAILED', NULL, convert_from(decode($1, 'hex'), 'UTF8')::jsonb)\nRETURNING id, ts;",
+        "options": {
+          "queryReplacement": "={{ $json.audit_hex }}"
+        }
+      },
+      "id": "wf08-audit-ks-err",
+      "name": "Hex Guard写入Kill Switch失败审计",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1200,
+        640
+      ],
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "postgres": {
+          "id": "Fx9kGIsIzX41SXx1",
+          "name": "Postgres (quant_ops)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.FEISHU_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ msg_type: \"text\", content: { text: $('编码Kill Switch失败审计与P0告警').first().json.feishu_text } }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "wf08-feishu-ks-err",
+      "name": "推送飞书Kill Switch失败P0告警",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1460,
+        640
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: false, error: 'kill_switch_rejected', message: '执行引擎 Kill Switch 返回失败状态', engine_response: $('编码Kill Switch P0广播与Hex审计').first().json.engine_response } }}",
+        "options": {
+          "responseCode": 502
+        }
+      },
+      "id": "wf08-respond-ks-biz-502",
+      "name": "返回Kill Switch业务失败502",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1980,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: false, error: 'kill_switch_dispatch_failed', message: $('编码Kill Switch失败审计与P0告警').first().json.error_message } }}",
+        "options": {
+          "responseCode": 502
+        }
+      },
+      "id": "wf08-respond-ks-502",
+      "name": "返回Kill Switch失败502",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1980,
+        640
+      ]
+    }
+  ],
+  "connections": {
+    "每5分钟触发对账": {
+      "main": [
+        [
+          {
+            "node": "调用执行引擎三向对账",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "调用执行引擎三向对账": {
+      "main": [
+        [
+          {
+            "node": "对账结果分级与15分钟冷却判定",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "对账接口异常冷却判定",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "对账结果分级与15分钟冷却判定": {
+      "main": [
+        [
+          {
+            "node": "Hex Guard写入WF08对账审计",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Hex Guard写入WF08对账审计": {
+      "main": [
+        [
+          {
+            "node": "是否需要推送WF08对账告警",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "是否需要推送WF08对账告警",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "是否需要推送WF08对账告警": {
+      "main": [
+        [
+          {
+            "node": "推送飞书WF08对账告警",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "对账接口异常冷却判定": {
+      "main": [
+        [
+          {
+            "node": "Hex Guard写入WF08对账异常审计",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Hex Guard写入WF08对账异常审计": {
+      "main": [
+        [
+          {
+            "node": "是否推送对账接口故障告警",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "是否推送对账接口故障告警",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "是否推送对账接口故障告警": {
+      "main": [
+        [
+          {
+            "node": "推送飞书WF08对账故障告警",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "接收Kill Switch紧急指令Webhook": {
+      "main": [
+        [
+          {
+            "node": "校验Kill Switch入参",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "校验Kill Switch入参": {
+      "main": [
+        [
+          {
+            "node": "Kill Switch参数是否合法",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Kill Switch参数是否合法": {
+      "main": [
+        [
+          {
+            "node": "调用执行引擎Kill Switch",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "返回Kill Switch参数错误400",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "调用执行引擎Kill Switch": {
+      "main": [
+        [
+          {
+            "node": "编码Kill Switch P0广播与Hex审计",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "编码Kill Switch失败审计与P0告警",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "编码Kill Switch P0广播与Hex审计": {
+      "main": [
+        [
+          {
+            "node": "Hex Guard写入Kill Switch审计",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Hex Guard写入Kill Switch审计": {
+      "main": [
+        [
+          {
+            "node": "推送飞书Kill Switch P0广播",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "推送飞书Kill Switch P0广播",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "推送飞书Kill Switch P0广播": {
+      "main": [
+        [
+          {
+            "node": "Kill Switch后端是否成功",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Kill Switch后端是否成功",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Kill Switch后端是否成功": {
+      "main": [
+        [
+          {
+            "node": "返回Kill Switch成功200",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "返回Kill Switch业务失败502",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "编码Kill Switch失败审计与P0告警": {
+      "main": [
+        [
+          {
+            "node": "Hex Guard写入Kill Switch失败审计",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Hex Guard写入Kill Switch失败审计": {
+      "main": [
+        [
+          {
+            "node": "推送飞书Kill Switch失败P0告警",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "推送飞书Kill Switch失败P0告警",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "推送飞书Kill Switch失败P0告警": {
+      "main": [
+        [
+          {
+            "node": "返回Kill Switch失败502",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "返回Kill Switch失败502",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Shanghai",
+    "availableInMCP": true
+  }
+}
