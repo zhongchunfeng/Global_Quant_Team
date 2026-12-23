@@ -900,6 +900,69 @@ class TestExecutionEngineService(unittest.TestCase):
         self.assertTrue(sent["reduce_only"])
         self.assertEqual(sent["action"], "reduce")
         self.assertAlmostEqual(sent["target_lots"], 0.10, places=4)
+        # reduce 后剩余 0.10 手风险必须真实落库进 l2_meta.candidate_risk_pct（0.10*250/10000*100 = 0.25%）
+        self.assertAlmostEqual(res["l2_meta"]["candidate_risk_pct"], 0.25, places=4)
+
+    def test_raw_lots_below_min_blocked_never_implicit_flatten(self) -> None:
+        pg = FakePG()
+        pg.gate_artifact = _make_gate_artifact(SAMPLE_STRATEGY_SOURCE)
+        pg.gate_artifact["payload"]["params"]["risk_fraction"] = 0.0001
+        pg.symbol_spec["max_lots_cap"] = 0.50
+        svc, hk_calls, _ = self._build_service(
+            pg,
+            frm_resp={"regime": "CRISIS", "global_position_scale": 0.0, "trading_halt_recommended": True, "bucket_risk_gates": []},
+            snapshot={
+                "equity": 1000.0,
+                "positions_by_magic": {"41001": [{"ticket": 89, "symbol": "XAUUSD-ECN", "type": "BUY", "volume": 0.20, "sl": 2640.0}]},
+            },
+        )
+        res = svc.evaluate_and_dispatch({"strategy_id": "xau_demo_v1"})
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["reason"], "LOTS_BELOW_MIN")
+        self.assertEqual(len(hk_calls), 0)
+
+    def test_stress_scale_triggers_reduce_and_active_open_retains_reduce_exposure(self) -> None:
+        for label, cur_vol in [("from_equal_010", 0.10), ("from_larger_020", 0.20)]:
+            with self.subTest(label=label):
+                pg = FakePG()
+                # equity=10000, risk=0.005, sl=250 => raw=0.20 (被 max_lots_cap=0.10 限顶)
+                # STRESS scale=0.5 => eff=0.0025 => 10000*0.0025/250 = 0.10；这里设 max_lots_cap=0.50, sl=500 => raw=0.10, scaled=0.05!
+                pg.gate_artifact = _make_gate_artifact(SAMPLE_STRATEGY_SOURCE)
+                pg.gate_artifact["payload"]["params"]["risk_fraction"] = 0.005
+                pg.gate_artifact["payload"]["params"]["sl_points"] = 500.0
+                pg.symbol_spec["max_lots_cap"] = 0.50
+                svc, hk_calls, _ = self._build_service(
+                    pg,
+                    frm_resp={
+                        "regime": "STRESS",
+                        "global_position_scale": 0.5,
+                        "trading_halt_recommended": False,
+                        "bucket_risk_gates": [{"bucket": "COMMODITY", "bucket_position_scale": 0.5}],
+                    },
+                    snapshot={
+                        "equity": 10000.0,
+                        "positions_by_magic": {"41001": [{"ticket": 90, "symbol": "XAUUSD-ECN", "type": "BUY", "volume": cur_vol, "sl": 2640.0}]},
+                    },
+                )
+                res = svc.evaluate_and_dispatch({"strategy_id": "xau_demo_v1"})
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["action"], "reduce")
+                self.assertEqual(len(hk_calls), 1)
+                sent = json.loads(hk_calls[0][2].decode("utf-8"))
+                self.assertTrue(sent["reduce_only"])
+                self.assertAlmostEqual(sent["target_lots"], 0.05, places=4)
+                # 剩余 0.05 手 * 500 点 * 1.0 / 10000 * 100 = 0.25%
+                self.assertAlmostEqual(res["l2_meta"]["candidate_risk_pct"], 0.25, places=4)
+                open_sql = next(sql for sql, _ in pg.sql_log if "SELECT /* OPEN_EXPOSURES */" in sql)
+                self.assertIn("action IN ('open', 'add', 'reverse', 'reduce')", open_sql)
+
+        # 验证非 reduce_only 开仓路径的锁内 cap_check_sql 也包含 'reduce'
+        pg_open = FakePG()
+        svc_open, _, _ = self._build_service(pg_open)
+        svc_open.evaluate_and_dispatch({"strategy_id": "xau_demo_v1"})
+        lock_sql = next(sql for sql, _ in pg_open.sql_log if "pg_advisory_xact_lock(9041003)" in sql)
+        self.assertIn("action IN ('open', 'add', 'reverse', 'reduce')", lock_sql)
+        self.assertIn("ei.action IN ('open', 'add', 'reverse', 'reduce')", lock_sql)
 
     def test_tca_matches_intent_by_order_ticket_and_deal_ticket(self) -> None:
         pg = FakePG()

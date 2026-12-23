@@ -363,6 +363,14 @@ def _calc_arrival_slippage_points(
     return round(diff / point, 2)
 
 
+def _calc_position_risk_pct(lots: float, sl_points: float, spec: SymbolSpec, equity: float) -> float:
+    """按实际目标手数与止损点数反算占实时净值的风险百分比(%)，供 reduce 剩余敞口精准落库。"""
+    if lots <= 0.0 or sl_points <= 0.0 or equity <= 0.0 or spec.trade_tick_size <= 0.0:
+        return 0.0
+    val_per_point = (spec.point / spec.trade_tick_size) * spec.trade_tick_value
+    return round((lots * sl_points * val_per_point / equity) * 100.0, 4)
+
+
 class L2PortfolioRiskGuard:
     """NUC 侧 L2 组合风控闸门（所有回撤与风险字段单位均为百分比数值 %，如 -6.0 代表 -6.0%）。"""
 
@@ -1163,13 +1171,13 @@ SELECT /* HITL_SIGNOFF */ row_to_json(t)::text FROM (
     SELECT strategy_id, magic, symbol, target_direction, target_lots, l2_check
     FROM latest_filled
     WHERE COALESCE(target_lots, 0) > 0
-      AND action IN ('open', 'add', 'reverse')
+      AND action IN ('open', 'add', 'reverse', 'reduce')
       AND CASE WHEN target_direction ~ '^-?[0-9]+$' THEN target_direction::int ELSE 0 END <> 0
     UNION ALL
     SELECT ei.strategy_id, ei.magic, ei.symbol, ei.target_direction, ei.target_lots, ei.l2_check
     FROM exec_intent ei
     WHERE ei.status IN ('pending', 'sent')
-      AND ei.action IN ('open', 'add', 'reverse')
+      AND ei.action IN ('open', 'add', 'reverse', 'reduce')
       AND COALESCE(ei.target_lots, 0) > 0
       AND ei.intent_id <> '{intent_id}'
   ),
@@ -1442,23 +1450,32 @@ SELECT /* MARKET_BARS */ coalesce(json_agg(row_to_json(b) ORDER BY b.time ASC), 
             swap_rollover3days=int(spec.get("swap_rollover3days", 3) if spec.get("swap_rollover3days") is not None else 3),
         )
 
-        # 先基于原始信号目标判定 action/reduce_only，确保 CRISIS 下同向纯减仓(reduce)与全平(close)均不被误挡
-        raw_lots = 0.0 if target_direction == 0 else _calc_lots(equity, base_risk_frac, sl_points, spec_obj)
-        prelim_action, prelim_reduce_only, _ = self._classify_signal_action(
-            target_direction=target_direction,
-            current_signed=current_signed,
-            suggested_lots=raw_lots,
-        )
-        if prelim_action == "noop":
-            return {"ok": True, "action": "noop", "reason": "NO_DELTA", "l0_source": l0_gate["source"]}
-
-        if prelim_reduce_only:
+        # L0 分支判定：
+        # 1) target_direction == 0 为纯平仓，始终放行；
+        # 2) CRISIS / trading_halt_recommended 下仅允许合法同向 reduce（严禁 raw_lots < volume_min 误落 reduce 变相全平）；
+        # 3) 非 CRISIS（含 STRESS scale < 1）统一先经过 L0 缩放后再分类，杜绝提前短路吞掉缩仓。
+        is_halt = l0_gate["regime"] == "CRISIS" or bool(l0_gate["trading_halt_recommended"])
+        if target_direction == 0:
+            action, reduce_only, target_lots = self._classify_signal_action(
+                target_direction=0,
+                current_signed=current_signed,
+                suggested_lots=0.0,
+            )
+            if action == "noop":
+                return {"ok": True, "action": "noop", "reason": "NO_DELTA", "l0_source": l0_gate["source"]}
             eff_risk_frac = 0.0
-            action = prelim_action
-            reduce_only = True
-            target_lots = 0.0 if target_direction == 0 else raw_lots
-        else:
-            if l0_gate["regime"] == "CRISIS" or l0_gate["trading_halt_recommended"]:
+        elif is_halt:
+            raw_lots = _calc_lots(equity, base_risk_frac, sl_points, spec_obj)
+            if raw_lots < spec_obj.volume_min:
+                return {"ok": False, "reason": "LOTS_BELOW_MIN", "l0_source": l0_gate["source"], "l0_gate": l0_gate}
+            action, reduce_only, target_lots = self._classify_signal_action(
+                target_direction=target_direction,
+                current_signed=current_signed,
+                suggested_lots=raw_lots,
+            )
+            if action == "noop":
+                return {"ok": True, "action": "noop", "reason": "NO_DELTA", "l0_source": l0_gate["source"]}
+            if not reduce_only:
                 self._record_audit(
                     trace_id=trace_id,
                     workflow_id="WF-03",
@@ -1468,15 +1485,19 @@ SELECT /* MARKET_BARS */ coalesce(json_agg(row_to_json(b) ORDER BY b.time ASC), 
                     strategy_id=strategy_id,
                     defense_line="OPS_EXEC",
                     veto_flag=True,
-                    verdict={"l0_gate": l0_gate, "target_direction": target_direction, "current_signed": current_signed, "action": prelim_action},
+                    verdict={"l0_gate": l0_gate, "target_direction": target_direction, "current_signed": current_signed, "action": action},
                 )
                 return {"ok": False, "reason": "L0_HALT_BLOCKED", "l0_source": l0_gate["source"], "l0_gate": l0_gate}
+            eff_risk_frac = 0.0
+        else:
             eff_risk_frac, halted_by_scale = _apply_l0_gate_to_risk_fraction(
                 base_risk_frac, risk_obj, "scale_and_halt_crisis"
             )
             if halted_by_scale:
                 return {"ok": False, "reason": "L0_HALT_BLOCKED", "l0_source": l0_gate["source"], "l0_gate": l0_gate}
             suggested_lots = _calc_lots(equity, eff_risk_frac, sl_points, spec_obj)
+            if suggested_lots < spec_obj.volume_min:
+                return {"ok": False, "reason": "LOTS_BELOW_MIN", "l0_source": l0_gate["source"], "l0_gate": l0_gate}
             action, reduce_only, target_lots = self._classify_signal_action(
                 target_direction=target_direction,
                 current_signed=current_signed,
@@ -1484,8 +1505,6 @@ SELECT /* MARKET_BARS */ coalesce(json_agg(row_to_json(b) ORDER BY b.time ASC), 
             )
             if action == "noop":
                 return {"ok": True, "action": "noop", "reason": "NO_DELTA", "l0_source": l0_gate["source"]}
-            if target_direction != 0 and target_lots < spec_obj.volume_min:
-                return {"ok": True, "action": "noop", "reason": "VOLUME_BELOW_MIN", "l0_source": l0_gate["source"]}
 
         portfolio_state = self._query_json(
             "SELECT /* RISK_STATE */ row_to_json(t)::text FROM portfolio_risk_state t WHERE scope_key = :'scope_key';",
@@ -1510,13 +1529,13 @@ SELECT /* OPEN_EXPOSURES */ coalesce(json_agg(row_to_json(e)), '[]'::json)::text
     SELECT strategy_id, magic, symbol, target_direction, target_lots, l2_check
     FROM latest_filled
     WHERE COALESCE(target_lots, 0) > 0
-      AND action IN ('open', 'add', 'reverse')
+      AND action IN ('open', 'add', 'reverse', 'reduce')
       AND CASE WHEN target_direction ~ '^-?[0-9]+$' THEN target_direction::int ELSE 0 END <> 0
     UNION ALL
     SELECT ei.strategy_id, ei.magic, ei.symbol, ei.target_direction, ei.target_lots, ei.l2_check
     FROM exec_intent ei
     WHERE ei.status IN ('pending', 'sent')
-      AND ei.action IN ('open', 'add', 'reverse')
+      AND ei.action IN ('open', 'add', 'reverse', 'reduce')
       AND COALESCE(ei.target_lots, 0) > 0
   )
   SELECT ao.strategy_id, ao.magic, ao.symbol,
@@ -1535,7 +1554,13 @@ SELECT /* OPEN_EXPOSURES */ coalesce(json_agg(row_to_json(e)), '[]'::json)::text
         if bt_max_dd is None:
             bt_max_dd = (strategy.get("kill_criteria") or {}).get("backtest_max_dd_pct")
 
-        candidate_risk_pct = round(eff_risk_frac * 100.0, 4) if not reduce_only else 0.0
+        # 部分减仓 reduce 落库真实剩余仓位风险，确保其他策略在 OPEN_EXPOSURES/锁内校验中不漏算剩余敞口
+        if action == "close" or target_lots <= 0.0:
+            candidate_risk_pct = 0.0
+        elif action == "reduce":
+            candidate_risk_pct = _calc_position_risk_pct(target_lots, sl_points, spec_obj, equity)
+        else:
+            candidate_risk_pct = round(eff_risk_frac * 100.0, 4)
         l2_ok, l2_reasons, l2_meta = self._l2_guard.evaluate(
             strategy=strategy,
             gate_artifact=gate_artifact,
