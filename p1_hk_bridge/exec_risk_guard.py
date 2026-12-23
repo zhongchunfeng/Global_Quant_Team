@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import sqlite3
@@ -18,10 +19,15 @@ import threading
 import time
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_FLOOR
+from functools import lru_cache
 from typing import Any
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-TERMINAL_STATUSES = frozenset({"FILLED", "PARTIAL", "REJECTED", "EXPIRED", "EMERGENCY_CLOSED"})
+logger = logging.getLogger("hk_mt5_bridge.exec_risk_guard")
+
+TERMINAL_STATUSES = frozenset(
+    {"FILLED", "PARTIAL", "REJECTED", "EXPIRED", "EMERGENCY_CLOSED", "EMERGENCY_CLOSE_FAILED"}
+)
 DEFAULT_MAX_RISK_PCT = 0.005
 DEFAULT_DAILY_WARN_PCT = -0.012
 DEFAULT_DAILY_LOCK_PCT = -0.020
@@ -39,8 +45,32 @@ DEFAULT_SPREAD_HARD_CAPS: dict[str, float] = {
 DEFAULT_FALLBACK_SPREAD_CAP = 50.0
 DEFAULT_MAX_LOTS_CAP_FALLBACK = 0.10
 MACRO_BLACKOUT_PAD_SEC = 900  # 高危宏观事件前后 15 分钟
-NY_TZ = ZoneInfo("America/New_York")
 INDEX_HINT_KEYWORDS = ("NAS100", "US100", "US30", "SPX", "US500", "DJ30", "NDX")
+
+
+@lru_cache(maxsize=1)
+def get_ny_tz() -> ZoneInfo:
+    """延迟解析 America/New_York 时区，避免缺 tzdata 时拖垮只读桥；缺失时显式报错禁止退化固定偏移。"""
+    try:
+        return ZoneInfo("America/New_York")
+    except ZoneInfoNotFoundError as exc:
+        raise RuntimeError("缺少 tzdata 时区数据库，无法解析 America/New_York；请在 HK 节点安装 tzdata") from exc
+
+
+def _to_finite_float(value: Any, default: float | None = None) -> tuple[float, bool]:
+    if value is None:
+        if default is None:
+            return 0.0, False
+        return float(default), math.isfinite(default)
+    if isinstance(value, bool):
+        return 0.0, False
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return 0.0, False
+    if not math.isfinite(num):
+        return 0.0, False
+    return num, True
 
 
 def utc_day_key(ts: int) -> str:
@@ -364,7 +394,10 @@ class ExecLedgerDB:
         return row is not None
 
     def update_daily_equity(self, day_key: str, equity: float) -> tuple[float, bool, str]:
-        """更新当日净值并判定日内回撤；一旦触发 -2.0% 锁定，后续净值反弹也不会自动解锁。"""
+        """更新当日净值并判定日内回撤；保留既有手动日损锁，且触发 -2.0% 后反弹不自动解锁。"""
+        eq_val, eq_ok = _to_finite_float(equity)
+        if not eq_ok or eq_val <= 0:
+            raise ValueError(f"非法权益数值: {equity!r}")
         now_ts = int(time.time())
         with self._lock:
             cur = self._conn.cursor()
@@ -374,16 +407,18 @@ class ExecLedgerDB:
                     "SELECT day_start_equity, warning_triggered, locked, lock_reason FROM daily_risk_state WHERE day_key = ?",
                     (day_key,),
                 ).fetchone()
-                if row is None or float(row["day_start_equity"]) <= 0:
-                    start_eq = float(equity)
+                if row is None:
+                    start_eq = eq_val
                     warn, locked, lock_reason = 0, 0, ""
                 else:
-                    start_eq = float(row["day_start_equity"])
+                    # 关键防绕过：首日先手动 set_daily_loss_lock (day_start_equity==0) 时，必须保留原锁状态与告警位。
+                    existing_start = float(row["day_start_equity"])
+                    start_eq = existing_start if existing_start > 0 else eq_val
                     warn = int(row["warning_triggered"])
                     locked = int(row["locked"])
                     lock_reason = str(row["lock_reason"])
 
-                dd_pct = (float(equity) - start_eq) / start_eq if start_eq > 0 else 0.0
+                dd_pct = (eq_val - start_eq) / start_eq if start_eq > 0 else 0.0
                 if dd_pct <= DEFAULT_DAILY_WARN_PCT:
                     warn = 1
                 if not locked and dd_pct <= DEFAULT_DAILY_LOCK_PCT:
@@ -397,6 +432,7 @@ class ExecLedgerDB:
                         warning_triggered, locked, lock_reason, updated_at
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(day_key) DO UPDATE SET
+                        day_start_equity = excluded.day_start_equity,
                         current_equity = excluded.current_equity,
                         drawdown_pct = excluded.drawdown_pct,
                         warning_triggered = excluded.warning_triggered,
@@ -404,7 +440,7 @@ class ExecLedgerDB:
                         lock_reason = excluded.lock_reason,
                         updated_at = excluded.updated_at
                     """,
-                    (day_key, start_eq, float(equity), dd_pct, warn, locked, lock_reason, now_ts),
+                    (day_key, start_eq, eq_val, dd_pct, warn, locked, lock_reason, now_ts),
                 )
                 cur.execute("COMMIT;")
                 return dd_pct, bool(locked), lock_reason
@@ -464,15 +500,17 @@ class ExecLedgerDB:
 
 
 def _classify_exposure(intent: dict[str, Any]) -> tuple[bool, bool, float, list[str]]:
-    """判定意图是否为纯平仓/纯减仓（逃生放行），并拒绝非法手数或 reduce_only 反手。"""
+    """判定意图是否为纯平仓/纯减仓（逃生放行），并拒绝非法/非有限手数或 reduce_only 反手。"""
     try:
         direction = int(intent.get("target_direction", 0))
-        target_lots = float(intent.get("target_lots", 0.0))
-        current_signed = float(intent.get("current_signed_lots", 0.0))
     except (TypeError, ValueError):
         return False, False, 0.0, ["INVALID_VOLUME_FIELDS"]
+    target_lots, lots_ok = _to_finite_float(intent.get("target_lots", 0.0))
+    current_signed, cur_ok = _to_finite_float(intent.get("current_signed_lots", 0.0))
+    if not lots_ok or not cur_ok:
+        return False, False, 0.0, ["INVALID_VOLUME_FIELDS"]
 
-    if direction not in (-1, 0, 1) or not math.isfinite(target_lots) or target_lots < 0:
+    if direction not in (-1, 0, 1) or target_lots < 0:
         return False, False, 0.0, ["INVALID_TARGET_EXPOSURE"]
     if direction == 0 and target_lots > 1e-9:
         return False, False, 0.0, ["INVALID_TARGET_EXPOSURE"]
@@ -502,8 +540,15 @@ def _check_structural_blackout(symbol: str, sym_limit: dict[str, Any], now_ts: i
     if utc_mins >= 23 * 60 + 50 or utc_mins <= 15:
         reasons.append("BLACKOUT_ROLLOVER")
 
-    # 采用纽约时区统一处理夏/冬令时下的 FX 周五 17:00 收盘、周日 17:00 开盘及美股 09:30 开盘。
-    ny_dt = datetime.fromtimestamp(now_ts, tz=NY_TZ)
+    # 延迟加载纽约时区处理夏/冬令时下的 FX 周末与美股开盘；缺 tzdata 时 Fail-Closed。
+    try:
+        ny_tz = get_ny_tz()
+    except RuntimeError:
+        logger.error("tzdata 缺失，Fail-Closed 拦截开仓")
+        reasons.append("NY_TZDATA_MISSING")
+        return reasons
+
+    ny_dt = datetime.fromtimestamp(now_ts, tz=ny_tz)
     ny_mins = ny_dt.hour * 60 + ny_dt.minute
     is_fri_close = ny_dt.weekday() == 4 and ny_mins >= 16 * 60 + 30
     is_sat = ny_dt.weekday() == 5
@@ -517,8 +562,35 @@ def _check_structural_blackout(symbol: str, sym_limit: dict[str, Any], now_ts: i
     return reasons
 
 
+def _parse_event_ts(raw: Any) -> int | None:
+    """兼容 Unix 秒时间戳与 ISO-8601 TIMESTAMPTZ 字符串；非法项返回 None。"""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        return int(raw) if math.isfinite(float(raw)) and float(raw) > 0 else None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        num = float(text)
+        return int(num) if math.isfinite(num) and num > 0 else None
+    except ValueError:
+        pass
+    try:
+        iso_text = text[:-1] + "+00:00" if text.endswith("Z") else text
+        dt = datetime.fromisoformat(iso_text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp())
+    except ValueError:
+        return None
+
+
 def _event_matches_symbol(event: dict[str, Any], symbol: str, sym_limit: dict[str, Any]) -> bool:
-    ev_symbols = {str(s) for s in (event.get("symbols") or []) if s}
+    ev_symbols = {str(s).strip() for s in (event.get("symbols") or []) if s}
+    single_sym = str(event.get("symbol") or "").strip()
+    if single_sym:
+        ev_symbols.add(single_sym)
     ev_tags = {str(t).upper() for t in (event.get("tags") or event.get("blackout_tags") or []) if t}
     if not ev_symbols and not ev_tags:
         return True
@@ -535,10 +607,14 @@ def _check_macro_blackout(
     events: list[dict[str, Any]], symbol: str, sym_limit: dict[str, Any], now_ts: int
 ) -> bool:
     for event in events:
-        start_ts = int(event.get("start_ts") or event.get("event_ts") or 0)
-        if start_ts <= 0:
+        raw_start = event.get("start_ts") if event.get("start_ts") is not None else event.get("event_ts")
+        start_ts = _parse_event_ts(raw_start)
+        if start_ts is None:
+            logger.warning("跳过非法 blackout_events 时间项: %r", raw_start)
             continue
-        end_ts = int(event.get("end_ts") or start_ts)
+        raw_end = event.get("end_ts")
+        parsed_end = _parse_event_ts(raw_end) if raw_end is not None else None
+        end_ts = parsed_end if parsed_end is not None else start_ts
         if not (start_ts - MACRO_BLACKOUT_PAD_SEC <= now_ts <= end_ts + MACRO_BLACKOUT_PAD_SEC):
             continue
         if _event_matches_symbol(event, symbol, sym_limit):
@@ -562,31 +638,39 @@ class L1RiskGuard:
         now_ts: int,
     ) -> tuple[bool, float, float, str]:
         """校验点差是否触发熔断；基线缺失或为 0 时绝不除零，退化到保守品种硬上限。"""
-        point = float(symbol_info.get("point", 0.0) or 0.0)
-        bid = float(tick.get("bid", 0.0) or 0.0)
-        ask = float(tick.get("ask", 0.0) or 0.0)
+        point, point_ok = _to_finite_float(symbol_info.get("point", 0.0), default=0.0)
+        bid, bid_ok = _to_finite_float(tick.get("bid", 0.0), default=0.0)
+        ask, ask_ok = _to_finite_float(tick.get("ask", 0.0), default=0.0)
+        if not (point_ok and bid_ok and ask_ok):
+            return False, -1.0, 0.0, "invalid_tick"
         if bid > 0 and ask >= bid and point > 0:
             spread_pts = (ask - bid) / point
         elif "spread" in symbol_info and symbol_info.get("spread") is not None:
-            spread_pts = float(symbol_info["spread"])
+            spread_pts, sp_ok = _to_finite_float(symbol_info["spread"])
+            if not sp_ok or spread_pts < 0:
+                return False, -1.0, 0.0, "invalid_tick"
         else:
             return False, -1.0, 0.0, "invalid_tick"
 
         hour_key = str(datetime.fromtimestamp(now_ts, tz=timezone.utc).hour)
         sym_buckets = micro_map.get(symbol) or {}
-        median = sym_buckets.get(hour_key, sym_buckets.get("*", 0.0))
-        if median is not None and float(median) > 0:
-            limit = float(median) * DEFAULT_SPREAD_MULTIPLIER
-            explicit_cap = float(sym_limit.get("max_spread_points", 0.0) or 0.0)
-            if explicit_cap > 0:
+        median_raw = sym_buckets.get(hour_key, sym_buckets.get("*", 0.0))
+        median, med_ok = _to_finite_float(median_raw, default=0.0)
+        if med_ok and median > 0:
+            limit = median * DEFAULT_SPREAD_MULTIPLIER
+            explicit_cap, cap_ok = _to_finite_float(sym_limit.get("max_spread_points", 0.0), default=0.0)
+            if cap_ok and explicit_cap > 0:
                 limit = min(limit, explicit_cap)
             return spread_pts <= limit + 1e-9, spread_pts, limit, "microstructure_3x"
 
-        fallback_cap = float(
+        fallback_raw = (
             sym_limit.get("max_spread_points")
             or DEFAULT_SPREAD_HARD_CAPS.get(symbol)
             or DEFAULT_FALLBACK_SPREAD_CAP
         )
+        fallback_cap, fb_ok = _to_finite_float(fallback_raw, default=DEFAULT_FALLBACK_SPREAD_CAP)
+        if not fb_ok or fallback_cap <= 0:
+            fallback_cap = DEFAULT_FALLBACK_SPREAD_CAP
         return spread_pts <= fallback_cap + 1e-9, spread_pts, fallback_cap, "hard_cap_fallback"
 
     def _evaluate_open_risk(
@@ -599,34 +683,46 @@ class L1RiskGuard:
         meta: dict[str, Any],
     ) -> list[str]:
         reasons: list[str] = []
-        target_lots = float(intent.get("target_lots", 0.0))
-        sl_points = float(intent.get("sl_points", 0.0) or 0.0)
-        stops_level = float(symbol_info.get("trade_stops_level", 0.0) or 0.0)
-        if sl_points <= 0:
+        target_lots, lots_ok = _to_finite_float(intent.get("target_lots", 0.0), default=0.0)
+        sl_points, sl_ok = _to_finite_float(intent.get("sl_points", 0.0), default=0.0)
+        tp_points, tp_ok = _to_finite_float(intent.get("tp_points", 0.0), default=0.0)
+        stops_level, stops_ok = _to_finite_float(symbol_info.get("trade_stops_level", 0.0), default=0.0)
+        if not lots_ok or target_lots < 0:
+            reasons.append("INVALID_VOLUME_FIELDS")
+        if not sl_ok or not tp_ok or tp_points < 0 or not stops_ok:
+            reasons.append("INVALID_SL_TP")
+        elif sl_points <= 0:
             reasons.append("SL_REQUIRED")
         elif sl_points < stops_level:
             reasons.append("SL_BELOW_STOPS_LEVEL")
 
-        max_lots_cap = float(sym_limit.get("max_lots_cap") or DEFAULT_MAX_LOTS_CAP_FALLBACK)
+        max_lots_cap, cap_ok = _to_finite_float(sym_limit.get("max_lots_cap"), default=DEFAULT_MAX_LOTS_CAP_FALLBACK)
+        if not cap_ok or max_lots_cap <= 0:
+            max_lots_cap = DEFAULT_MAX_LOTS_CAP_FALLBACK
         meta["max_lots_cap"] = max_lots_cap
         meta["max_lots_cap_source"] = "symbol_limits" if sym_limit.get("max_lots_cap") else "fallback"
-        if target_lots > max_lots_cap + 1e-9:
+        if lots_ok and target_lots > max_lots_cap + 1e-9:
             reasons.append("MAX_LOTS_CAP_EXCEEDED")
 
-        volume_max = float(symbol_info.get("volume_max", 0.0) or 0.0)
-        if volume_max > 0 and target_lots > volume_max + 1e-9:
+        volume_max, vmax_ok = _to_finite_float(symbol_info.get("volume_max", 0.0), default=0.0)
+        if vmax_ok and volume_max > 0 and lots_ok and target_lots > volume_max + 1e-9:
             reasons.append("VOLUME_MAX_EXCEEDED")
 
-        tick_value = float(symbol_info.get("trade_tick_value", 0.0) or 0.0)
-        tick_size = float(symbol_info.get("trade_tick_size", 0.0) or 0.0)
-        point = float(symbol_info.get("point", 0.0) or 0.0)
-        if tick_value <= 0 or tick_size <= 0 or point <= 0 or equity <= 0:
+        tick_value, tv_ok = _to_finite_float(symbol_info.get("trade_tick_value", 0.0), default=0.0)
+        tick_size, ts_ok = _to_finite_float(symbol_info.get("trade_tick_size", 0.0), default=0.0)
+        point, pt_ok = _to_finite_float(symbol_info.get("point", 0.0), default=0.0)
+        if not (tv_ok and ts_ok and pt_ok) or tick_value <= 0 or tick_size <= 0 or point <= 0 or not math.isfinite(equity) or equity <= 0:
             reasons.append("SYMBOL_RISK_SPEC_INVALID")
+            return reasons
+        if not (lots_ok and sl_ok and sl_points > 0):
             return reasons
 
         point_value = tick_value * (point / tick_size)
-        risk_usd = target_lots * max(0.0, sl_points) * point_value
+        risk_usd = target_lots * sl_points * point_value
         max_risk_usd = equity * DEFAULT_MAX_RISK_PCT
+        if not math.isfinite(risk_usd) or not math.isfinite(max_risk_usd):
+            reasons.append("SINGLE_TRADE_RISK_EXCEEDED")
+            return reasons
         meta["risk_usd"] = round(risk_usd, 4)
         meta["max_risk_usd"] = round(max_risk_usd, 4)
         if risk_usd > max_risk_usd + 1e-9:
@@ -661,9 +757,12 @@ class L1RiskGuard:
         meta["is_pure_reduction"] = is_pure_reduction
         meta["target_signed_lots"] = target_signed
 
-        equity = float(account.get("equity", 0.0) or 0.0)
+        equity, eq_ok = _to_finite_float(account.get("equity", 0.0), default=0.0)
         day_key = utc_day_key(now_ts)
-        dd_pct, daily_locked, lock_reason = self.ledger.update_daily_equity(day_key, equity) if equity > 0 else (0.0, False, "")
+        if eq_ok and equity > 0:
+            dd_pct, daily_locked, lock_reason = self.ledger.update_daily_equity(day_key, equity)
+        else:
+            dd_pct, daily_locked, lock_reason = 0.0, False, ""
         meta["daily_drawdown_pct"] = round(dd_pct, 6)
         meta["daily_lock_reason"] = lock_reason
 
@@ -677,15 +776,17 @@ class L1RiskGuard:
             reasons.append("MAGIC_LOCKED")
         if self.ledger.is_symbol_locked(symbol):
             reasons.append("SYMBOL_LOCKED")
-        if equity <= 0:
+        if not eq_ok or equity <= 0:
             reasons.append("INVALID_EQUITY")
         elif daily_locked:
             reasons.append("DAILY_LOSS_LOCKED")
 
         # 3) 最低保证金水平（MT5 空仓时 margin==0 且 margin_level==0，不得误杀首单）。
-        margin = float(account.get("margin", 0.0) or 0.0)
-        margin_level = float(account.get("margin_level", 0.0) or 0.0)
-        if (margin > 0 or margin_level > 0) and margin_level < DEFAULT_MARGIN_BLOCK_OPEN:
+        margin, margin_ok = _to_finite_float(account.get("margin", 0.0), default=0.0)
+        margin_level, ml_ok = _to_finite_float(account.get("margin_level", 0.0), default=0.0)
+        if not margin_ok or not ml_ok or margin < 0 or margin_level < 0:
+            reasons.append("INVALID_MARGIN")
+        elif (margin > 0 or margin_level > 0) and margin_level < DEFAULT_MARGIN_BLOCK_OPEN:
             reasons.append("MARGIN_LEVEL_LOW")
 
         ctx = self.ledger.get_risk_context()
@@ -696,8 +797,8 @@ class L1RiskGuard:
         spread_ok, spread_pts, spread_limit, spread_src = self._evaluate_spread(
             symbol, symbol_info, tick, sym_limit, ctx["symbol_microstructure"], now_ts
         )
-        meta["spread_points"] = round(spread_pts, 2)
-        meta["spread_limit_points"] = round(spread_limit, 2)
+        meta["spread_points"] = round(spread_pts, 2) if math.isfinite(spread_pts) else -1.0
+        meta["spread_limit_points"] = round(spread_limit, 2) if math.isfinite(spread_limit) else 0.0
         meta["spread_limit_source"] = spread_src
         if not spread_ok:
             reasons.append("SPREAD_CIRCUIT_BREAKER" if spread_src != "invalid_tick" else "INVALID_TICK")

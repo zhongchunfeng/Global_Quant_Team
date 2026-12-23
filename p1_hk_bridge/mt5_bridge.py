@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -268,9 +269,16 @@ def _watchdog_loop() -> None:
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     if not HMAC_SECRET:
         raise RuntimeError("必须设置环境变量 BRIDGE_HMAC_SECRET")
+    if EXECUTION_ENABLED:
+        if not EXEC_HMAC_SECRET:
+            raise RuntimeError("执行模式启用时必须设置独立环境变量 BRIDGE_EXEC_HMAC_SECRET")
+        if hmac.compare_digest(EXEC_HMAC_SECRET, HMAC_SECRET):
+            raise RuntimeError("严禁复用只读密钥 BRIDGE_HMAC_SECRET 作为执行写密钥 BRIDGE_EXEC_HMAC_SECRET")
+        # 启动期提前 Fail-Fast 校验 tzdata，只读模式下不触发以免拖垮行情桥。
+        exec_risk_guard.get_ny_tz()
     if not _init_mt5_sdk():
         raise RuntimeError(f"MT5 初始化失败: {mt5.last_error()}")
-    logger.info("HK MT5 只读执行桥启动成功")
+    logger.info("HK MT5 执行桥启动成功 (execution_enabled=%s)", EXECUTION_ENABLED)
     t = threading.Thread(target=_watchdog_loop, daemon=True)
     t.start()
     try:
@@ -499,9 +507,14 @@ async def unfreeze(
     x_timestamp: str | None = Header(default=None),
     x_signature: str | None = Header(default=None),
 ) -> dict[str, str]:
-    """人工确认后解除 Frozen 状态。"""
+    """仅限非执行模式且非手动冻结的 Dead-man 失联态解锁；执行冻结态必须走 /exec/admin/unlock。"""
     body = await request.body()
     verify_hmac(body, x_timestamp, x_signature)
+    if EXECUTION_ENABLED or bridge_state.manual_frozen:
+        raise HTTPException(
+            status_code=403,
+            detail="执行模式或手动冻结态下禁止通过 /admin/unfreeze 解锁，请使用 POST /exec/admin/unlock",
+        )
     new_state = bridge_state.reset_manual()
     logger.warning("收到人工签名指令，bridge_state 已重置为 %s", new_state)
     return {"bridge_state": new_state}
@@ -740,10 +753,42 @@ def _calc_sl_tp_prices(
     return sl, tp
 
 
+def _reject_non_finite_json(token: str) -> Any:
+    raise ValueError(f"禁止非有限 JSON 数值: {token}")
+
+
+def _parse_json_strict(body: bytes) -> dict[str, Any]:
+    """严格解析 JSON 对象，拒绝 NaN / Infinity / -Infinity 防止绕过数值风控。"""
+    try:
+        parsed = json.loads(body.decode("utf-8"), parse_constant=_reject_non_finite_json)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"非法 JSON 请求体: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise HTTPException(status_code=400, detail="请求载荷必须为 JSON 对象")
+    return parsed
+
+
+def _extract_request_target(request: Request) -> tuple[str, str]:
+    """提取 HTTP 方法与 path[?query]，供写签名原文绑定防跨端点/篡改参数重放。"""
+    method = str(getattr(request, "method", "") or "").upper()
+    url_obj = getattr(request, "url", None)
+    path = str(getattr(url_obj, "path", "") or "")
+    query = str(getattr(url_obj, "query", "") or "")
+    if not method or not path:
+        raise HTTPException(status_code=401, detail="缺少请求方法或路径，无法完成写签名校验")
+    path_and_query = f"{path}?{query}" if query else path
+    return method, path_and_query
+
+
+def build_exec_signing_payload(timestamp: str, method: str, path_and_query: str, body: bytes) -> bytes:
+    """构造 /exec/* 权威 HMAC 签名原文：{ts}.{METHOD}.{path[?query]}.{body}。"""
+    return f"{timestamp}.{method.upper()}.{path_and_query}.".encode("utf-8") + body
+
+
 def verify_exec_access(
     request: Request, body: bytes, x_exec_timestamp: str | None, x_exec_signature: str | None
 ) -> Any:
-    """四重物理锁死校验：开关锁 -> 来源 IP 锁 -> 独立写签名(±60s) -> 账号与 Demo 模式双锁。"""
+    """四重物理锁死校验：开关锁 -> 来源 IP 锁 -> 独立写密钥与绑定方法/路径签名(±60s) -> Demo 双锁。"""
     if not EXECUTION_ENABLED:
         raise HTTPException(status_code=403, detail="执行写通道已禁用 (BRIDGE_EXECUTION_ENABLED != true)")
 
@@ -755,6 +800,9 @@ def verify_exec_access(
 
     if not EXEC_HMAC_SECRET:
         raise HTTPException(status_code=403, detail="未配置独立写签名密钥 BRIDGE_EXEC_HMAC_SECRET")
+    if HMAC_SECRET and hmac.compare_digest(EXEC_HMAC_SECRET, HMAC_SECRET):
+        logger.critical("检测到 BRIDGE_EXEC_HMAC_SECRET 复用只读密钥 BRIDGE_HMAC_SECRET，已硬拒单")
+        raise HTTPException(status_code=403, detail="严禁复用只读密钥 BRIDGE_HMAC_SECRET 作为执行写密钥")
     if not x_exec_timestamp or not x_exec_signature:
         raise HTTPException(status_code=401, detail="缺少执行写签名头 X-Exec-Timestamp / X-Exec-Signature")
     try:
@@ -764,7 +812,9 @@ def verify_exec_access(
     if abs(time.time() - ts) > EXEC_MAX_SKEW_SEC:
         raise HTTPException(status_code=401, detail="执行写请求已过期（超过 ±60s 允许偏差）")
 
-    expected = hmac.new(EXEC_HMAC_SECRET, f"{x_exec_timestamp}.".encode("utf-8") + body, hashlib.sha256).hexdigest()
+    method, path_and_query = _extract_request_target(request)
+    signing_bytes = build_exec_signing_payload(x_exec_timestamp, method, path_and_query, body)
+    expected = hmac.new(EXEC_HMAC_SECRET, signing_bytes, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(expected, x_exec_signature):
         raise HTTPException(status_code=401, detail="执行写 HMAC 签名校验失败")
 
@@ -821,6 +871,17 @@ def _get_magic_symbol_positions(magic: int, symbol: str) -> tuple[list[Any], flo
     return matched, round(signed, 8)
 
 
+def _resolve_position_ticket(order_ticket: int, deal_ticket: int) -> int:
+    """优先从权威成交记录读取 position_id（兼容 Hedging/Netting 差异），无结果时回退 order_ticket。"""
+    if deal_ticket > 0:
+        deals = mt5.history_deals_get(ticket=int(deal_ticket)) or []
+        for deal in deals:
+            pos_id = int(getattr(deal, "position_id", 0) or 0)
+            if pos_id > 0:
+                return pos_id
+    return int(order_ticket)
+
+
 def _is_position_sl_protected(position_ticket: int) -> bool:
     pos_list = mt5.positions_get(ticket=int(position_ticket)) or []
     return any(float(getattr(p, "sl", 0.0) or 0.0) > 0.0 for p in pos_list)
@@ -835,6 +896,7 @@ def _enforce_l3_sl_guard(
     tp_price: float,
     volume: float,
     deviation: int,
+    state_ctx: dict[str, Any] | None = None,
 ) -> tuple[bool, str, dict[str, Any]]:
     """L3 止损 3 秒守卫：成交后若 pos.sl==0，最多补挂 2 次，失败或超时立即市价强平并锁 magic。"""
     if _is_position_sl_protected(position_ticket):
@@ -870,20 +932,38 @@ def _enforce_l3_sl_guard(
     )()
     close_res = _send_close_position(target_pos, volume, deviation, "l3_sl_guard_close")
     close_ret = int(getattr(close_res, "retcode", -1)) if close_res is not None else -1
+    done_code = int(getattr(mt5, "TRADE_RETCODE_DONE", 10009))
     exec_ledger.lock_magic(magic, "L3_SL_GUARD_EMERGENCY_CLOSE")
+    if close_ret == done_code:
+        send_feishu_direct_alert(
+            "L3 止损补挂失败 -> 市价强平 (P0)",
+            f"ticket={position_ticket}, symbol={symbol}, magic={magic}, sl_attempts={attempts}, close_retcode={close_ret}，已锁定该 magic。",
+        )
+        return False, "EMERGENCY_CLOSED", {"sl_attempts": attempts, "emergency_close_retcode": close_ret}
+
+    # 强平也未完整成交：严禁谎报 EMERGENCY_CLOSED，必须落盘 EMERGENCY_CLOSE_FAILED 并升级告警。
+    if state_ctx is not None:
+        state_ctx["sl_close_failed"] = True
     send_feishu_direct_alert(
-        "L3 止损补挂失败 -> 市价强平 (P0)",
-        f"ticket={position_ticket}, symbol={symbol}, magic={magic}, sl_attempts={attempts}, close_retcode={close_ret}，已锁定该 magic。",
+        "L3 止损强平失败 -> 存在裸奔持仓 (P0 最高紧急)",
+        f"ticket={position_ticket}, symbol={symbol}, magic={magic}, sl_attempts={attempts}, close_retcode={close_ret}，请立即登录 MT5 人工处置！",
     )
-    return False, "EMERGENCY_CLOSED", {"sl_attempts": attempts, "emergency_close_retcode": close_ret}
+    return False, "EMERGENCY_CLOSE_FAILED", {"sl_attempts": attempts, "emergency_close_retcode": close_ret}
 
 
 def _close_delta_positions(
-    positions: list[Any], volume_to_close: float, step: float, vmin: float, deviation: int
+    positions: list[Any],
+    volume_to_close: float,
+    step: float,
+    vmin: float,
+    deviation: int,
+    state_ctx: dict[str, Any] | None = None,
 ) -> tuple[bool, list[int], dict[str, Any]]:
-    remaining = volume_to_close
+    remaining = round(float(volume_to_close), 8)
     closed_tickets: list[int] = []
-    last_ret = int(getattr(mt5, "TRADE_RETCODE_DONE", 10009))
+    done_code = int(getattr(mt5, "TRADE_RETCODE_DONE", 10009))
+    partial_code = int(getattr(mt5, "TRADE_RETCODE_DONE_PARTIAL", 10010))
+    last_ret = done_code
     last_price = 0.0
     last_order = 0
     for pos in positions:
@@ -892,17 +972,34 @@ def _close_delta_positions(
         vol = _normalize_volume(min(float(pos.volume), remaining), step, vmin)
         if vol <= 0:
             continue
+        if state_ctx is not None:
+            state_ctx["order_sent"] = True
         res = _send_close_position(pos, vol, deviation, "p4_reduce")
         if res is None:
-            return False, closed_tickets, {"mt5_retcode": -1, "error": "close_send_none"}
+            return False, closed_tickets, {"mt5_retcode": -1, "error": "close_send_none", "remaining_volume": remaining}
         last_ret = int(getattr(res, "retcode", -1))
         last_price = float(getattr(res, "price", 0.0) or 0.0)
         last_order = int(getattr(res, "order", 0) or 0)
-        if last_ret not in (int(getattr(mt5, "TRADE_RETCODE_DONE", 10009)), int(getattr(mt5, "TRADE_RETCODE_DONE_PARTIAL", 10010))):
-            return False, closed_tickets, {"mt5_retcode": last_ret, "order_ticket": last_order}
+        if last_ret not in (done_code, partial_code):
+            return False, closed_tickets, {"mt5_retcode": last_ret, "order_ticket": last_order, "remaining_volume": remaining}
+        raw_filled = float(getattr(res, "volume", 0.0) or 0.0)
+        filled_vol = raw_filled if raw_filled > 0 else (vol if last_ret == done_code else 0.0)
+        if filled_vol <= 0:
+            return False, closed_tickets, {"mt5_retcode": last_ret, "order_ticket": last_order, "error": "partial_zero_fill", "remaining_volume": remaining}
+        if state_ctx is not None:
+            state_ctx["order_filled"] = True
         closed_tickets.append(int(pos.ticket))
-        remaining = round(remaining - vol, 8)
-    return True, closed_tickets, {"mt5_retcode": last_ret, "order_ticket": last_order, "exec_price": last_price}
+        remaining = round(max(0.0, remaining - filled_vol), 8)
+        if last_ret == partial_code and filled_vol + 1e-9 < vol:
+            # 部分成交未平净该笔仓位，立即停止避免误以为已平净而反向开新仓。
+            return False, closed_tickets, {"mt5_retcode": last_ret, "order_ticket": last_order, "exec_price": last_price, "remaining_volume": remaining}
+    fully_closed = remaining + 1e-9 < vmin
+    return fully_closed, closed_tickets, {
+        "mt5_retcode": last_ret,
+        "order_ticket": last_order,
+        "exec_price": last_price,
+        "remaining_volume": remaining,
+    }
 
 
 def _open_new_exposure(
@@ -915,6 +1012,7 @@ def _open_new_exposure(
     deviation: int,
     sym_info: Any,
     tick: Any,
+    state_ctx: dict[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     digits = int(getattr(sym_info, "digits", 2) or 2)
     point = float(getattr(sym_info, "point", 0.0) or 0.0)
@@ -935,6 +1033,8 @@ def _open_new_exposure(
         "type_time": int(getattr(mt5, "ORDER_TIME_GTC", 0)),
         "type_filling": _resolve_filling_mode(sym_info),
     }
+    if state_ctx is not None:
+        state_ctx["order_sent"] = True
     res = mt5.order_send(req)
     if res is None:
         return "REJECTED", {"mt5_retcode": -1, "error": "order_send_none"}
@@ -945,11 +1045,12 @@ def _open_new_exposure(
     exec_vol = float(getattr(res, "volume", 0.0) or 0.0)
     done_code = int(getattr(mt5, "TRADE_RETCODE_DONE", 10009))
     partial_code = int(getattr(mt5, "TRADE_RETCODE_DONE_PARTIAL", 10010))
+    pos_ticket = _resolve_position_ticket(order_ticket, deal_ticket) if retcode in (done_code, partial_code) else order_ticket
     info: dict[str, Any] = {
         "mt5_retcode": retcode,
         "order_ticket": order_ticket,
         "deal_ticket": deal_ticket,
-        "position_ticket": order_ticket,
+        "position_ticket": pos_ticket,
         "exec_price": exec_price,
         "exec_volume": exec_vol,
         "sl_price": sl_price,
@@ -957,14 +1058,16 @@ def _open_new_exposure(
     }
     if retcode not in (done_code, partial_code):
         return "REJECTED", info
+    if state_ctx is not None:
+        state_ctx["order_filled"] = True
 
     ok_sl, sl_status, sl_meta = _enforce_l3_sl_guard(
-        order_ticket, symbol, magic, direction, sl_price, tp_price, exec_vol or volume, deviation
+        pos_ticket, symbol, magic, direction, sl_price, tp_price, exec_vol or volume, deviation, state_ctx=state_ctx
     )
     info.update(sl_meta)
     info["sl_guard_status"] = sl_status
     if not ok_sl:
-        return "EMERGENCY_CLOSED", info
+        return sl_status, info
     return ("PARTIAL" if retcode == partial_code else "FILLED"), info
 
 
@@ -1043,21 +1146,14 @@ def check_and_run_margin_deleveraging() -> dict[str, Any]:
     return {"triggered": True, "initial_margin_level": margin_level, "reduced": reduced, "bridge_state": bridge_state.state}
 
 
-@app.post("/exec/intent")
-async def exec_intent(
+def _handle_exec_intent_sync(
     request: Request,
-    x_exec_timestamp: str | None = Header(default=None),
-    x_exec_signature: str | None = Header(default=None),
+    body: bytes,
+    x_exec_timestamp: str | None,
+    x_exec_signature: str | None,
 ) -> dict[str, Any]:
-    """目标仓位意图执行端点：四重锁死 + SQLite 幂等 + L1 全检 + L3 3 秒止损守卫。"""
-    body = await request.body()
     acc = verify_exec_access(request, body, x_exec_timestamp, x_exec_signature)
-    try:
-        payload = json.loads(body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise HTTPException(status_code=400, detail="非法 JSON 请求体") from exc
-    if not isinstance(payload, dict):
-        raise HTTPException(status_code=400, detail="意图载荷必须为 JSON 对象")
+    payload = _parse_json_strict(body)
 
     intent_id = str(payload.get("intent_id", "")).strip()
     symbol = str(payload.get("symbol", "")).strip()
@@ -1066,7 +1162,7 @@ async def exec_intent(
     if "magic" not in payload or "valid_until" not in payload:
         raise HTTPException(status_code=400, detail="缺少必填字段 magic / valid_until")
     try:
-        int(payload["magic"])
+        magic_val = int(payload["magic"])
         int(payload["valid_until"])
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail="magic 与 valid_until 必须为整数") from exc
@@ -1080,16 +1176,49 @@ async def exec_intent(
         replay["idempotent_replay"] = True
         return replay
 
+    state_ctx: dict[str, Any] = {"order_sent": False, "order_filled": False, "sl_close_failed": False}
     try:
-        return _execute_acquired_intent(intent_id, payload, acc)
+        return _execute_acquired_intent(intent_id, payload, acc, state_ctx=state_ctx)
     except Exception as exc:  # noqa: BLE001
-        err_result = {"intent_id": intent_id, "status": "REJECTED", "reasons": [f"EXEC_EXCEPTION:{type(exc).__name__}"], "idempotent_replay": False}
-        exec_ledger.finalize_intent(intent_id, "REJECTED", err_result)
-        logger.error("执行意图异常 intent_id=%s err=%s", intent_id, exc)
+        if state_ctx.get("sl_close_failed"):
+            err_status = "EMERGENCY_CLOSE_FAILED"
+        elif state_ctx.get("order_filled") or state_ctx.get("order_sent"):
+            err_status = "PARTIAL"
+        else:
+            err_status = "REJECTED"
+        if err_status != "REJECTED":
+            exec_ledger.lock_magic(magic_val, f"POST_ORDER_EXCEPTION:{type(exc).__name__}")
+            send_feishu_direct_alert(
+                "执行意图发单后异常 (P0)",
+                f"intent_id={intent_id}, magic={magic_val}, status={err_status}, err={exc}，已锁定 magic 请核查持仓！",
+            )
+        err_result = {
+            "intent_id": intent_id,
+            "status": err_status,
+            "reasons": [f"EXEC_EXCEPTION:{type(exc).__name__}"],
+            "order_sent": bool(state_ctx.get("order_sent")),
+            "order_filled": bool(state_ctx.get("order_filled")),
+            "idempotent_replay": False,
+        }
+        exec_ledger.finalize_intent(intent_id, err_status, err_result)
+        logger.error("执行意图异常 intent_id=%s status=%s err=%s", intent_id, err_status, exc)
         return err_result
 
 
-def _execute_acquired_intent(intent_id: str, payload: dict[str, Any], acc: Any) -> dict[str, Any]:
+@app.post("/exec/intent")
+async def exec_intent(
+    request: Request,
+    x_exec_timestamp: str | None = Header(default=None),
+    x_exec_signature: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """目标仓位意图执行端点：全同步阻塞逻辑放入线程池，避免阻塞 ASGI 事件循环。"""
+    body = await request.body()
+    return await asyncio.to_thread(_handle_exec_intent_sync, request, body, x_exec_timestamp, x_exec_signature)
+
+
+def _execute_acquired_intent(
+    intent_id: str, payload: dict[str, Any], acc: Any, state_ctx: dict[str, Any] | None = None
+) -> dict[str, Any]:
     now_ts = int(time.time())
     symbol = str(payload["symbol"])
     magic = int(payload["magic"])
@@ -1143,6 +1272,7 @@ def _execute_acquired_intent(intent_id: str, payload: dict[str, Any], acc: Any) 
     status, exec_info = _dispatch_target_delta(
         positions, current_signed, target_signed, target_dir, target_lots, delta,
         symbol, magic, sl_points, tp_points, deviation, step, vmin, sym_info, tick,
+        state_ctx=state_ctx,
     )
     final_res = {
         "intent_id": intent_id,
@@ -1172,22 +1302,36 @@ def _dispatch_target_delta(
     vmin: float,
     sym_info: Any,
     tick: Any,
+    state_ctx: dict[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     # 1) 纯减仓 / 全平
     if abs(target_signed) <= 1e-9 or (current_signed * target_signed > 0 and abs(target_signed) < abs(current_signed)):
         close_vol = _normalize_volume(abs(delta), step, vmin)
-        ok_close, closed, info = _close_delta_positions(positions, close_vol, step, vmin, deviation)
+        ok_close, closed, info = _close_delta_positions(positions, close_vol, step, vmin, deviation, state_ctx=state_ctx)
         info["closed_tickets"] = closed
-        return ("FILLED" if ok_close else "REJECTED"), info
+        if ok_close:
+            return "FILLED", info
+        return ("PARTIAL" if closed else "REJECTED"), info
 
-    # 2) 反手：先平净现有反向仓位，再开新方向目标仓位
+    # 2) 反手：必须确认旧仓完全平净并重拉最新报价后才开新方向；任何半途失败均标 PARTIAL 杜绝谎报 REJECTED。
     if current_signed * target_signed < 0:
-        ok_flat, closed, flat_info = _close_delta_positions(positions, abs(current_signed), step, vmin, deviation)
+        ok_flat, closed, flat_info = _close_delta_positions(positions, abs(current_signed), step, vmin, deviation, state_ctx=state_ctx)
         if not ok_flat:
-            return "REJECTED", {"closed_tickets": closed, **flat_info}
+            return ("PARTIAL" if closed else "REJECTED"), {"closed_tickets": closed, "stage": "reverse_close_incomplete", **flat_info}
         open_vol = _normalize_volume(target_lots, step, vmin)
-        status, open_info = _open_new_exposure(symbol, magic, target_dir, open_vol, sl_points, tp_points, deviation, sym_info, tick)
+        if open_vol <= 0:
+            return "PARTIAL", {"closed_tickets": closed, "stage": "reverse_open_skipped", "error": "VOLUME_BELOW_MIN_AFTER_CLOSE"}
+        fresh_tick = mt5.symbol_info_tick(symbol)
+        if fresh_tick is None:
+            return "PARTIAL", {"closed_tickets": closed, "stage": "reverse_open_skipped", "error": "FRESH_TICK_UNAVAILABLE_AFTER_CLOSE"}
+        status, open_info = _open_new_exposure(
+            symbol, magic, target_dir, open_vol, sl_points, tp_points, deviation, sym_info, fresh_tick, state_ctx=state_ctx
+        )
         open_info["closed_tickets"] = closed
+        if status == "REJECTED":
+            open_info["stage"] = "reverse_open_failed"
+            open_info["open_rejected"] = True
+            return "PARTIAL", open_info
         return status, open_info
 
     # 3) 新开 / 同向加仓
@@ -1195,7 +1339,9 @@ def _dispatch_target_delta(
     open_vol = _normalize_volume(abs(delta), step, vmin)
     if open_vol <= 0:
         return "REJECTED", {"error": "VOLUME_BELOW_MIN"}
-    return _open_new_exposure(symbol, magic, open_dir, open_vol, sl_points, tp_points, deviation, sym_info, tick)
+    return _open_new_exposure(
+        symbol, magic, open_dir, open_vol, sl_points, tp_points, deviation, sym_info, tick, state_ctx=state_ctx
+    )
 
 
 @app.get("/exec/intent/{intent_id}")
@@ -1213,6 +1359,15 @@ def get_exec_intent(
     return record
 
 
+def _handle_sync_risk_context_sync(
+    request: Request, body: bytes, x_exec_timestamp: str | None, x_exec_signature: str | None
+) -> dict[str, Any]:
+    verify_exec_access(request, body, x_exec_timestamp, x_exec_signature)
+    payload = _parse_json_strict(body)
+    counts = exec_ledger.sync_risk_context(payload)
+    return {"ok": True, "synced": counts, "ts": int(time.time())}
+
+
 @app.post("/exec/sync-risk-context")
 async def sync_risk_context(
     request: Request,
@@ -1221,30 +1376,14 @@ async def sync_risk_context(
 ) -> dict[str, Any]:
     """同步 symbol_registry / symbol_microstructure / blackout_events 至 HK SQLite。"""
     body = await request.body()
-    verify_exec_access(request, body, x_exec_timestamp, x_exec_signature)
-    try:
-        payload = json.loads(body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise HTTPException(status_code=400, detail="非法 JSON 请求体") from exc
-    if not isinstance(payload, dict):
-        raise HTTPException(status_code=400, detail="上下文载荷必须为 JSON 对象")
-    counts = exec_ledger.sync_risk_context(payload)
-    return {"ok": True, "synced": counts, "ts": int(time.time())}
+    return await asyncio.to_thread(_handle_sync_risk_context_sync, request, body, x_exec_timestamp, x_exec_signature)
 
 
-@app.post("/exec/kill-switch")
-async def exec_kill_switch(
-    request: Request,
-    x_exec_timestamp: str | None = Header(default=None),
-    x_exec_signature: str | None = Header(default=None),
+def _handle_kill_switch_sync(
+    request: Request, body: bytes, x_exec_timestamp: str | None, x_exec_signature: str | None
 ) -> dict[str, Any]:
-    """紧急熔断开关：支持 scope=magic|symbol|all 与 mode=freeze_only|flatten_and_freeze。"""
-    body = await request.body()
     verify_exec_access(request, body, x_exec_timestamp, x_exec_signature)
-    try:
-        payload = json.loads(body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise HTTPException(status_code=400, detail="非法 JSON 请求体") from exc
+    payload = _parse_json_strict(body)
 
     scope = str(payload.get("scope", "all")).strip().lower()
     mode = str(payload.get("mode", "freeze_only")).strip().lower()
@@ -1297,6 +1436,17 @@ async def exec_kill_switch(
     }
 
 
+@app.post("/exec/kill-switch")
+async def exec_kill_switch(
+    request: Request,
+    x_exec_timestamp: str | None = Header(default=None),
+    x_exec_signature: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """紧急熔断开关：支持 scope=magic|symbol|all 与 mode=freeze_only|flatten_and_freeze。"""
+    body = await request.body()
+    return await asyncio.to_thread(_handle_kill_switch_sync, request, body, x_exec_timestamp, x_exec_signature)
+
+
 @app.get("/exec/deals")
 def get_exec_deals(
     request: Request,
@@ -1332,19 +1482,11 @@ def get_exec_deals(
     return {"from_ts": start_ts, "to_ts": end_ts, "count": len(deals), "deals": deals}
 
 
-@app.post("/exec/admin/unlock")
-async def exec_admin_unlock(
-    request: Request,
-    x_exec_timestamp: str | None = Header(default=None),
-    x_exec_signature: str | None = Header(default=None),
+def _handle_admin_unlock_sync(
+    request: Request, body: bytes, x_exec_timestamp: str | None, x_exec_signature: str | None
 ) -> dict[str, Any]:
-    """人工显式解除执行桥冻结态、日内亏损锁或 magic/symbol 锁。"""
-    body = await request.body()
     verify_exec_access(request, body, x_exec_timestamp, x_exec_signature)
-    try:
-        payload = json.loads(body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise HTTPException(status_code=400, detail="非法 JSON 请求体") from exc
+    payload = _parse_json_strict(body)
 
     if payload.get("unlock_bridge"):
         bridge_state.reset_manual()
@@ -1361,3 +1503,14 @@ async def exec_admin_unlock(
         "bridge_state": bridge_state.state,
         "risk_snapshot": exec_ledger.get_risk_snapshot(),
     }
+
+
+@app.post("/exec/admin/unlock")
+async def exec_admin_unlock(
+    request: Request,
+    x_exec_timestamp: str | None = Header(default=None),
+    x_exec_signature: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """人工显式解除执行桥冻结态、日内亏损锁或 magic/symbol 锁。"""
+    body = await request.body()
+    return await asyncio.to_thread(_handle_admin_unlock_sync, request, body, x_exec_timestamp, x_exec_signature)

@@ -170,16 +170,32 @@ def _load_guard_module() -> types.ModuleType:
     return mod
 
 
-def _sign_exec(body: bytes, secret: str = EXEC_SECRET, ts: int | None = None) -> tuple[str, str]:
+def _sign_exec(
+    body: bytes,
+    secret: str = EXEC_SECRET,
+    ts: int | None = None,
+    method: str = "POST",
+    path_and_query: str = "/exec/intent",
+) -> tuple[str, str]:
     ts_str = str(int(time.time()) if ts is None else ts)
-    sig = hmac.new(secret.encode("utf-8"), f"{ts_str}.".encode("utf-8") + body, hashlib.sha256).hexdigest()
+    signing_bytes = f"{ts_str}.{method.upper()}.{path_and_query}.".encode("utf-8") + body
+    sig = hmac.new(secret.encode("utf-8"), signing_bytes, hashlib.sha256).hexdigest()
     return ts_str, sig
 
 
 class _FakeRequest:
-    def __init__(self, body: bytes, client_host: str = "100.75.93.73") -> None:
+    def __init__(
+        self,
+        body: bytes,
+        client_host: str = "100.75.93.73",
+        method: str = "POST",
+        path: str = "/exec/intent",
+        query: str = "",
+    ) -> None:
         self._body = body
         self.client = SimpleNamespace(host=client_host)
+        self.method = method
+        self.url = SimpleNamespace(path=path, query=query)
 
     async def body(self) -> bytes:
         return self._body
@@ -575,6 +591,88 @@ class TestL1RiskGuardAndLedger(unittest.TestCase):
         self.assertAlmostEqual(ranked[2]["reduce_volume"], 0.01)  # 0.03 * 0.5 -> floor 0.01
         self.assertFalse(ranked[2]["close_full"])
 
+    def test_ny_tzdata_missing_fail_closed_for_open_allows_close(self) -> None:
+        from zoneinfo import ZoneInfoNotFoundError
+
+        self.guard_mod.get_ny_tz.cache_clear()
+        try:
+            with mock.patch.object(self.guard_mod, "ZoneInfo", side_effect=ZoneInfoNotFoundError("no tzdata")):
+                with self.assertRaises(RuntimeError):
+                    self.guard_mod.get_ny_tz()
+                ok_open, reasons_open, _ = self.guard.evaluate_intent(
+                    _base_intent(), _base_account(), _base_symbol_info(), _base_tick(), "Normal", self.safe_ts
+                )
+                self.assertFalse(ok_open)
+                self.assertIn("NY_TZDATA_MISSING", reasons_open)
+
+                ok_close, reasons_close, _ = self.guard.evaluate_intent(
+                    _base_intent(action="close", target_direction=0, target_lots=0.0, reduce_only=True, current_signed_lots=0.02),
+                    _base_account(),
+                    _base_symbol_info(),
+                    _base_tick(),
+                    "Normal",
+                    self.safe_ts,
+                )
+                self.assertTrue(ok_close, f"缺 tzdata 时纯平仓仍应逃生: {reasons_close}")
+        finally:
+            self.guard_mod.get_ny_tz.cache_clear()
+
+    def test_non_finite_values_blocked_in_l1_guard(self) -> None:
+        cases = [
+            (_base_intent(sl_points=float("nan")), _base_account(), _base_symbol_info(), _base_tick(), "INVALID_SL_TP"),
+            (_base_intent(sl_points=float("inf")), _base_account(), _base_symbol_info(), _base_tick(), "INVALID_SL_TP"),
+            (_base_intent(tp_points=float("nan")), _base_account(), _base_symbol_info(), _base_tick(), "INVALID_SL_TP"),
+            (_base_intent(target_lots=float("nan")), _base_account(), _base_symbol_info(), _base_tick(), "INVALID_VOLUME_FIELDS"),
+            (_base_intent(), _base_account(equity=float("nan")), _base_symbol_info(), _base_tick(), "INVALID_EQUITY"),
+            (_base_intent(), _base_account(margin_level=float("nan")), _base_symbol_info(), _base_tick(), "INVALID_MARGIN"),
+            (_base_intent(), _base_account(), _base_symbol_info(), _base_tick(ask=float("inf")), "INVALID_TICK"),
+            (_base_intent(), _base_account(), _base_symbol_info(trade_tick_value=float("nan")), _base_tick(), "SYMBOL_RISK_SPEC_INVALID"),
+        ]
+        for intent, acc, info, tick, expected in cases:
+            ok, reasons, _ = self.guard.evaluate_intent(intent, acc, info, tick, "Normal", self.safe_ts)
+            self.assertFalse(ok, f"期望拦截 {expected}, 实际放行")
+            self.assertIn(expected, reasons)
+
+    def test_manual_daily_loss_lock_not_overwritten_on_first_equity_update(self) -> None:
+        day_key = "2026-12-22"
+        self.ledger.set_daily_loss_lock(day_key, "manual_cio_halt")
+        dd, locked, reason = self.ledger.update_daily_equity(day_key, 10000.0)
+        self.assertEqual(dd, 0.0)
+        self.assertTrue(locked)
+        self.assertEqual(reason, "manual_cio_halt")
+
+    def test_blackout_events_supports_singular_symbol_iso_ts_and_skips_bad_entry(self) -> None:
+        self.ledger.sync_risk_context(
+            {
+                "blackout_events": [
+                    {"title": "broken", "start_ts": "not-a-timestamp", "symbol": "XAUUSD-ECN"},
+                    {
+                        "title": "ISO Gold Event",
+                        "start_ts": "2026-12-22T12:05:00Z",
+                        "end_ts": "2026-12-22T12:15:00+00:00",
+                        "symbol": "XAUUSD-ECN",
+                    },
+                ]
+            }
+        )
+        ok_xau, reasons_xau, _ = self.guard.evaluate_intent(
+            _base_intent(symbol="XAUUSD-ECN"), _base_account(), _base_symbol_info(), _base_tick(), "Normal", self.safe_ts
+        )
+        self.assertFalse(ok_xau)
+        self.assertIn("BLACKOUT_MACRO_EVENT", reasons_xau)
+
+        # 不匹配单数 symbol 的其他品种正常放行，且不被非法记录炸毁
+        eur_info = _base_symbol_info(symbol="EURUSD-ECN", point=0.00001, trade_tick_size=0.00001, trade_stops_level=5)
+        ok_eur, reasons_eur, _ = self.guard.evaluate_intent(
+            _base_intent(symbol="EURUSD-ECN", sl_points=100.0),
+            _base_account(),
+            eur_info,
+            _base_tick(bid=1.08500, ask=1.08510),
+            "Normal",
+            self.safe_ts,
+        )
+        self.assertTrue(ok_eur, f"非目标品种不应被单数 symbol 黑窗拦截: {reasons_eur}")
+
 
 class TestHKBridgeExecEndpoints(unittest.TestCase):
     def setUp(self) -> None:
@@ -737,7 +835,7 @@ class TestHKBridgeExecEndpoints(unittest.TestCase):
 
         # 1) freeze_only: 撤挂单 + 冻结，不平仓
         payload_freeze = json.dumps({"scope": "all", "mode": "freeze_only", "reason": "test"}).encode("utf-8")
-        ts1, sig1 = _sign_exec(payload_freeze)
+        ts1, sig1 = _sign_exec(payload_freeze, method="POST", path_and_query="/exec/kill-switch")
         with (
             mock.patch.object(self.bridge.mt5, "orders_get", return_value=orders),
             mock.patch.object(self.bridge.mt5, "positions_get", return_value=positions),
@@ -746,7 +844,9 @@ class TestHKBridgeExecEndpoints(unittest.TestCase):
         ):
             res_freeze = asyncio.run(
                 self.bridge.app.routes[("POST", "/exec/kill-switch")](
-                    _FakeRequest(payload_freeze), x_exec_timestamp=ts1, x_exec_signature=sig1
+                    _FakeRequest(payload_freeze, method="POST", path="/exec/kill-switch"),
+                    x_exec_timestamp=ts1,
+                    x_exec_signature=sig1,
                 )
             )
         self.assertEqual(res_freeze["bridge_state"], "Frozen")
@@ -755,16 +855,18 @@ class TestHKBridgeExecEndpoints(unittest.TestCase):
 
         # 解锁后再测 flatten_and_freeze
         unlock_body = json.dumps({"unlock_bridge": True, "reason": "reset"}).encode("utf-8")
-        tsu, sigu = _sign_exec(unlock_body)
+        tsu, sigu = _sign_exec(unlock_body, method="POST", path_and_query="/exec/admin/unlock")
         asyncio.run(
             self.bridge.app.routes[("POST", "/exec/admin/unlock")](
-                _FakeRequest(unlock_body), x_exec_timestamp=tsu, x_exec_signature=sigu
+                _FakeRequest(unlock_body, method="POST", path="/exec/admin/unlock"),
+                x_exec_timestamp=tsu,
+                x_exec_signature=sigu,
             )
         )
 
         sent.clear()
         payload_flat = json.dumps({"scope": "all", "mode": "flatten_and_freeze", "reason": "emergency"}).encode("utf-8")
-        ts2, sig2 = _sign_exec(payload_flat)
+        ts2, sig2 = _sign_exec(payload_flat, method="POST", path_and_query="/exec/kill-switch")
         with (
             mock.patch.object(self.bridge.mt5, "orders_get", return_value=orders),
             mock.patch.object(self.bridge.mt5, "positions_get", return_value=positions),
@@ -773,7 +875,9 @@ class TestHKBridgeExecEndpoints(unittest.TestCase):
         ):
             res_flat = asyncio.run(
                 self.bridge.app.routes[("POST", "/exec/kill-switch")](
-                    _FakeRequest(payload_flat), x_exec_timestamp=ts2, x_exec_signature=sig2
+                    _FakeRequest(payload_flat, method="POST", path="/exec/kill-switch"),
+                    x_exec_timestamp=ts2,
+                    x_exec_signature=sig2,
                 )
             )
         self.assertEqual(res_flat["bridge_state"], "Frozen")
@@ -812,19 +916,24 @@ class TestHKBridgeExecEndpoints(unittest.TestCase):
 
     def test_sync_context_get_intent_and_deals_endpoints(self) -> None:
         sync_body = json.dumps({"symbol_registry": [{"symbol": "XAUUSD-ECN", "max_lots_cap": 0.08}]}).encode("utf-8")
-        ts1, sig1 = _sign_exec(sync_body)
+        ts1, sig1 = _sign_exec(sync_body, method="POST", path_and_query="/exec/sync-risk-context")
         res_sync = asyncio.run(
             self.bridge.app.routes[("POST", "/exec/sync-risk-context")](
-                _FakeRequest(sync_body), x_exec_timestamp=ts1, x_exec_signature=sig1
+                _FakeRequest(sync_body, method="POST", path="/exec/sync-risk-context"),
+                x_exec_timestamp=ts1,
+                x_exec_signature=sig1,
             )
         )
         self.assertEqual(res_sync["synced"]["symbol_limits"], 1)
 
         self.bridge.exec_ledger.try_acquire_intent("get_001", {"intent_id": "get_001"})
         self.bridge.exec_ledger.finalize_intent("get_001", "REJECTED", {"reasons": ["TEST"]})
-        ts2, sig2 = _sign_exec(b"")
+        ts2, sig2 = _sign_exec(b"", method="GET", path_and_query="/exec/intent/get_001")
         res_get = self.bridge.app.routes[("GET", "/exec/intent/{intent_id}")](
-            intent_id="get_001", request=_FakeRequest(b""), x_exec_timestamp=ts2, x_exec_signature=sig2
+            intent_id="get_001",
+            request=_FakeRequest(b"", method="GET", path="/exec/intent/get_001"),
+            x_exec_timestamp=ts2,
+            x_exec_signature=sig2,
         )
         self.assertEqual(res_get["status"], "REJECTED")
 
@@ -844,13 +953,231 @@ class TestHKBridgeExecEndpoints(unittest.TestCase):
             time=self.safe_ts,
             comment="p4",
         )
-        ts3, sig3 = _sign_exec(b"")
+        query_str = f"from_ts={self.safe_ts - 60}&to_ts={self.safe_ts + 60}"
+        ts3, sig3 = _sign_exec(b"", method="GET", path_and_query=f"/exec/deals?{query_str}")
         with mock.patch.object(self.bridge.mt5, "history_deals_get", return_value=[fake_deal]):
             res_deals = self.bridge.app.routes[("GET", "/exec/deals")](
-                request=_FakeRequest(b""), from_ts=self.safe_ts - 60, to_ts=self.safe_ts + 60, x_exec_timestamp=ts3, x_exec_signature=sig3
+                request=_FakeRequest(b"", method="GET", path="/exec/deals", query=query_str),
+                from_ts=self.safe_ts - 60,
+                to_ts=self.safe_ts + 60,
+                x_exec_timestamp=ts3,
+                x_exec_signature=sig3,
             )
         self.assertEqual(res_deals["count"], 1)
         self.assertEqual(res_deals["deals"][0]["ticket"], 501)
+
+    def test_admin_unfreeze_blocked_when_exec_enabled_or_manual_frozen(self) -> None:
+        ts_ro = str(int(time.time()))
+        sig_ro = hmac.new(READ_SECRET.encode("utf-8"), f"{ts_ro}.".encode("utf-8"), hashlib.sha256).hexdigest()
+        req = _FakeRequest(b"", method="POST", path="/admin/unfreeze")
+        unfreeze_fn = self.bridge.app.routes[("POST", "/admin/unfreeze")]
+
+        # 1) EXECUTION_ENABLED=true -> 403
+        with self.assertRaises(Exception) as ctx:
+            asyncio.run(unfreeze_fn(req, x_timestamp=ts_ro, x_signature=sig_ro))
+        self.assertEqual(ctx.exception.status_code, 403)
+
+        # 2) 非执行模式但手动冻结 -> 403
+        with mock.patch.object(self.bridge, "EXECUTION_ENABLED", False):
+            self.bridge.bridge_state.force_freeze("kill_switch")
+            with self.assertRaises(Exception) as ctx2:
+                asyncio.run(unfreeze_fn(req, x_timestamp=ts_ro, x_signature=sig_ro))
+            self.assertEqual(ctx2.exception.status_code, 403)
+
+            # 3) 非执行模式且仅 Dead-man 自动 Frozen -> 兼容放行
+            self.bridge.bridge_state.manual_frozen = False
+            self.bridge.bridge_state.state = "Frozen"
+            res = asyncio.run(unfreeze_fn(req, x_timestamp=ts_ro, x_signature=sig_ro))
+            self.assertEqual(res["bridge_state"], "Normal")
+
+    def test_exec_secret_reuse_rejected_in_verify_and_lifespan(self) -> None:
+        with mock.patch.object(self.bridge, "EXEC_HMAC_SECRET", READ_SECRET.encode("utf-8")):
+            with self.assertRaises(Exception) as ctx:
+                self._run_intent(_base_intent(valid_until=int(time.time()) + 60), secret=READ_SECRET)
+            self.assertEqual(ctx.exception.status_code, 403)
+
+            async def _enter_lifespan() -> None:
+                async with self.bridge.lifespan(self.bridge.app):
+                    pass
+
+            with self.assertRaises(RuntimeError):
+                asyncio.run(_enter_lifespan())
+
+    def test_json_nan_and_infinity_rejected_with_400(self) -> None:
+        for raw_text in (
+            '{"intent_id":"nan_1","magic":41001,"symbol":"XAUUSD-ECN","valid_until":9999999999,"sl_points":NaN}',
+            '{"intent_id":"inf_1","magic":41001,"symbol":"XAUUSD-ECN","valid_until":9999999999,"sl_points":Infinity}',
+            '{"intent_id":"ninf_1","magic":41001,"symbol":"XAUUSD-ECN","valid_until":9999999999,"target_lots":-Infinity}',
+        ):
+            raw = raw_text.encode("utf-8")
+            ts_str, sig = _sign_exec(raw, method="POST", path_and_query="/exec/intent")
+            with self.assertRaises(Exception) as ctx:
+                asyncio.run(
+                    self.bridge.app.routes[("POST", "/exec/intent")](
+                        _FakeRequest(raw, method="POST", path="/exec/intent"),
+                        x_exec_timestamp=ts_str,
+                        x_exec_signature=sig,
+                    )
+                )
+            self.assertEqual(ctx.exception.status_code, 400)
+
+    def test_l3_uses_deal_position_id_and_marks_emergency_close_failed(self) -> None:
+        intent = _base_intent(intent_id="l3_close_fail_001", magic=42009, valid_until=self.safe_ts + 120)
+        queried_tickets: list[object] = []
+
+        def fake_send(req: dict[str, object]) -> SimpleNamespace:
+            if req.get("action") == self.bridge.mt5.TRADE_ACTION_SLTP:
+                return SimpleNamespace(retcode=10006, order=0, deal=0, volume=0.0, price=0.0, comment="sltp fail")
+            if req.get("position") == 99111:
+                return SimpleNamespace(retcode=10006, order=0, deal=0, volume=0.0, price=0.0, comment="close fail")
+            return SimpleNamespace(retcode=10009, order=77001, deal=88001, volume=0.02, price=2650.20, comment="opened")
+
+        def fake_history(**kw: object) -> list[SimpleNamespace]:
+            if kw.get("ticket") == 88001:
+                return [SimpleNamespace(position_id=99111)]
+            return []
+
+        def fake_positions(**kw: object) -> list[SimpleNamespace]:
+            queried_tickets.append(kw.get("ticket"))
+            if kw.get("ticket") == 99111:
+                return [SimpleNamespace(ticket=99111, symbol="XAUUSD-ECN", magic=42009, type=0, volume=0.02, sl=0.0, tp=0.0)]
+            return []
+
+        with (
+            mock.patch.object(self.bridge.time, "time", return_value=float(self.safe_ts)),
+            mock.patch.object(self.bridge.mt5, "order_send", side_effect=fake_send),
+            mock.patch.object(self.bridge.mt5, "history_deals_get", side_effect=fake_history),
+            mock.patch.object(self.bridge.mt5, "positions_get", side_effect=fake_positions),
+            mock.patch.object(self.bridge, "send_feishu_direct_alert") as alert_mock,
+        ):
+            res = self._run_intent(intent)
+
+        self.assertEqual(res["position_ticket"], 99111)
+        self.assertIn(99111, queried_tickets)
+        self.assertEqual(res["status"], "EMERGENCY_CLOSE_FAILED")
+        self.assertTrue(self.bridge.exec_ledger.is_magic_locked(42009))
+        self.assertTrue(alert_mock.called)
+        self.assertIn("裸奔", alert_mock.call_args[0][0])
+
+    def test_reversal_partial_close_and_open_failure_never_lie_rejected(self) -> None:
+        # 1) 反手平仓 DONE_PARTIAL（只平了 0.01/0.02）绝不反向开新仓
+        existing = [SimpleNamespace(ticket=601, symbol="XAUUSD-ECN", magic=41001, type=0, volume=0.02, sl=2640.0, tp=2660.0)]
+        sent: list[dict[str, object]] = []
+
+        def fake_partial_send(req: dict[str, object]) -> SimpleNamespace:
+            sent.append(req)
+            return SimpleNamespace(retcode=10010, order=602, deal=603, volume=0.01, price=2650.0, comment="partial")
+
+        with (
+            mock.patch.object(self.bridge.time, "time", return_value=float(self.safe_ts)),
+            mock.patch.object(self.bridge.mt5, "positions_get", return_value=existing),
+            mock.patch.object(self.bridge.mt5, "order_send", side_effect=fake_partial_send),
+        ):
+            res = self._run_intent(
+                _base_intent(intent_id="rev_part_001", action="reverse", target_direction=-1, target_lots=0.02, valid_until=self.safe_ts + 120)
+            )
+        self.assertEqual(res["status"], "PARTIAL")
+        self.assertEqual(len(sent), 1)  # 仅发了平仓，严禁继续开反向单
+
+        # 2) 反手平仓全成，但新开单拒单 -> 必须升级 PARTIAL 且重拉了 fresh_tick
+        sent.clear()
+        tick_calls = 0
+
+        def fake_tick(_sym: str) -> SimpleNamespace:
+            nonlocal tick_calls
+            tick_calls += 1
+            return SimpleNamespace(bid=2650.00, ask=2650.20, time=self.safe_ts)
+
+        def fake_close_ok_open_fail(req: dict[str, object]) -> SimpleNamespace:
+            sent.append(req)
+            if req.get("position") == 601:
+                return SimpleNamespace(retcode=10009, order=610, deal=611, volume=0.02, price=2650.0, comment="flat")
+            return SimpleNamespace(retcode=10006, order=0, deal=0, volume=0.0, price=0.0, comment="open rejected")
+
+        with (
+            mock.patch.object(self.bridge.time, "time", return_value=float(self.safe_ts)),
+            mock.patch.object(self.bridge.mt5, "positions_get", return_value=existing),
+            mock.patch.object(self.bridge.mt5, "symbol_info_tick", side_effect=fake_tick),
+            mock.patch.object(self.bridge.mt5, "order_send", side_effect=fake_close_ok_open_fail),
+        ):
+            res2 = self._run_intent(
+                _base_intent(intent_id="rev_open_fail_001", action="reverse", target_direction=-1, target_lots=0.02, valid_until=self.safe_ts + 120)
+            )
+        self.assertEqual(res2["status"], "PARTIAL")
+        self.assertTrue(res2.get("open_rejected"))
+        self.assertGreaterEqual(tick_calls, 2)  # 至少执行前一次 + 平仓后重拉一次
+
+    def test_post_order_exception_never_records_rejected(self) -> None:
+        intent = _base_intent(intent_id="post_exc_001", magic=43001, valid_until=self.safe_ts + 120)
+
+        def fake_send(_req: dict[str, object]) -> SimpleNamespace:
+            return SimpleNamespace(retcode=10009, order=701, deal=702, volume=0.02, price=2650.2, comment="ok")
+
+        def boom_positions(**kw: object) -> list[SimpleNamespace]:
+            if kw.get("ticket") == 701:
+                raise RuntimeError("ipc dropped after fill")
+            return []
+
+        with (
+            mock.patch.object(self.bridge.time, "time", return_value=float(self.safe_ts)),
+            mock.patch.object(self.bridge.mt5, "order_send", side_effect=fake_send),
+            mock.patch.object(self.bridge.mt5, "positions_get", side_effect=boom_positions),
+            mock.patch.object(self.bridge, "send_feishu_direct_alert") as alert_mock,
+        ):
+            res = self._run_intent(intent)
+
+        self.assertEqual(res["status"], "PARTIAL")
+        self.assertTrue(res["order_filled"])
+        self.assertTrue(self.bridge.exec_ledger.is_magic_locked(43001))
+        self.assertTrue(alert_mock.called)
+        stored = self.bridge.exec_ledger.get_intent("post_exc_001")
+        self.assertEqual(stored["status"], "PARTIAL")
+
+    def test_hmac_binds_method_path_and_query_blocks_cross_endpoint_replay(self) -> None:
+        # 1) 签发给 /exec/sync-risk-context 的签名重放到 /exec/intent -> 401
+        body = json.dumps(_base_intent(valid_until=int(time.time()) + 60)).encode("utf-8")
+        ts_str, wrong_path_sig = _sign_exec(body, method="POST", path_and_query="/exec/sync-risk-context")
+        with self.assertRaises(Exception) as ctx:
+            asyncio.run(
+                self.bridge.app.routes[("POST", "/exec/intent")](
+                    _FakeRequest(body, method="POST", path="/exec/intent"),
+                    x_exec_timestamp=ts_str,
+                    x_exec_signature=wrong_path_sig,
+                )
+            )
+        self.assertEqual(ctx.exception.status_code, 401)
+
+        # 2) 篡改 GET /exec/deals query 参数 -> 401
+        ts_q, sig_q = _sign_exec(b"", method="GET", path_and_query="/exec/deals?from_ts=100&to_ts=200")
+        with self.assertRaises(Exception) as ctx2:
+            self.bridge.app.routes[("GET", "/exec/deals")](
+                request=_FakeRequest(b"", method="GET", path="/exec/deals", query="from_ts=1&to_ts=999"),
+                from_ts=1,
+                to_ts=999,
+                x_exec_timestamp=ts_q,
+                x_exec_signature=sig_q,
+            )
+        self.assertEqual(ctx2.exception.status_code, 401)
+
+    def test_async_exec_endpoints_offload_to_thread(self) -> None:
+        called_fns: list[str] = []
+        real_to_thread = asyncio.to_thread
+
+        async def spy_to_thread(fn: object, *args: object, **kwargs: object) -> object:
+            called_fns.append(getattr(fn, "__name__", str(fn)))
+            return await real_to_thread(fn, *args, **kwargs)  # type: ignore[arg-type]
+
+        sync_body = json.dumps({"symbol_registry": []}).encode("utf-8")
+        ts1, sig1 = _sign_exec(sync_body, method="POST", path_and_query="/exec/sync-risk-context")
+        with mock.patch.object(self.bridge.asyncio, "to_thread", side_effect=spy_to_thread):
+            asyncio.run(
+                self.bridge.app.routes[("POST", "/exec/sync-risk-context")](
+                    _FakeRequest(sync_body, method="POST", path="/exec/sync-risk-context"),
+                    x_exec_timestamp=ts1,
+                    x_exec_signature=sig1,
+                )
+            )
+        self.assertIn("_handle_sync_risk_context_sync", called_fns)
 
 
 if __name__ == "__main__":
