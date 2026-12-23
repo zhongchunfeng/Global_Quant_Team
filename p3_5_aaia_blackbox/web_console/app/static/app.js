@@ -138,17 +138,24 @@
   function switchView(viewName) {
     state.currentView = viewName;
     document.querySelectorAll("#sidebar-nav .nav-item").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.view === viewName);
+      const active = btn.dataset.view === viewName;
+      btn.classList.toggle("active", active);
+      if (active) {
+        btn.setAttribute("aria-current", "page");
+      } else {
+        btn.removeAttribute("aria-current");
+      }
     });
-    ["overview", "global-risk", "hermes", "n8n", "infra", "pipeline", "audit"].forEach((v) => {
+    ["overview", "global-risk", "execution", "hermes", "n8n", "infra", "pipeline", "audit"].forEach((v) => {
       const el = $(`view-${v}`);
       if (el) el.classList.toggle("hidden", v !== viewName);
     });
-    // 总览与智能体矩阵保持清爽；全球风险页与其他功能页展示统一工作台（承接同步/脚本实时日志）
-    const showWb = viewName !== "overview" && viewName !== "hermes";
+    // 总览、智能体矩阵与 P4 只读执行页保持清爽；其他功能页展示统一工作台（承接同步/脚本实时日志）
+    const showWb = viewName !== "overview" && viewName !== "hermes" && viewName !== "execution";
     $("workbench-section").classList.toggle("hidden", !showWb);
 
     if (viewName === "overview") { loadOverview(); loadL0Summary(); loadExecutionSummary(); }
+    if (viewName === "execution") loadExecutionSummary();
     if (viewName === "global-risk") {
       if (window.RiskControlModule) window.RiskControlModule.refresh(false);
     }
@@ -673,6 +680,8 @@
       loadOverview();
       loadExecutionSummary();
     });
+    const btnRefreshExec = $("btn-refresh-execution");
+    if (btnRefreshExec) btnRefreshExec.addEventListener("click", loadExecutionSummary);
     $("overview-date").addEventListener("change", loadOverview);
     $("btn-probe-hermes").addEventListener("click", loadHermesHealth);
     $("btn-refresh-n8n").addEventListener("click", loadN8nStatus);
@@ -1003,12 +1012,15 @@
   }
 
   function _p4FmtNum(val, digits = 2) {
-    if (val == null || Number.isNaN(Number(val))) return "--";
-    return Number(val).toFixed(digits);
+    if (val == null || val === "") return "--";
+    const num = Number(val);
+    if (!Number.isFinite(num)) return "--";
+    return num.toFixed(digits);
   }
 
   async function loadExecutionSummary() {
     const badge = $("p4-exec-badge");
+    const navBadge = $("nav-p4-badge");
     const notice = $("p4-exec-notice");
     try {
       const data = await apiFetch("/api/execution/summary?limit=30");
@@ -1017,6 +1029,10 @@
         if (badge) {
           badge.className = "badge amber";
           badge.textContent = "只读 · 未迁移";
+        }
+        if (navBadge) {
+          navBadge.className = "nav-badge amber";
+          navBadge.textContent = "待迁移";
         }
         if (notice) {
           notice.classList.remove("hidden");
@@ -1080,9 +1096,15 @@
         ? `裸奔 SL ${nakedCount} · 孤儿单 ${orphanCount} · ${_p4ShortTs(latestRec.ts)}`
         : "暂无对账记录";
 
+      const isAlert = portStatus === "FROZEN" || Boolean(recHasIssue);
+      const isWarn = !isAlert && portStatus !== "ACTIVE";
       if (badge) {
-        badge.className = `badge ${portStatus === "FROZEN" || recHasIssue ? "red" : "green"}`;
-        badge.textContent = portStatus === "FROZEN" || recHasIssue ? "只读 · 告警" : "只读 · 正常";
+        badge.className = `badge ${isAlert ? "red" : (isWarn ? "amber" : "green")}`;
+        badge.textContent = isAlert ? "只读 · 告警" : (isWarn ? "只读 · 注意" : "只读 · 正常");
+      }
+      if (navBadge) {
+        navBadge.className = `nav-badge ${isAlert ? "red" : (isWarn ? "amber" : "green")}`;
+        navBadge.textContent = isAlert ? "告警" : (isWarn ? "待机" : "正常");
       }
 
       const riskBody = $("p4-risk-tbody");
@@ -1163,6 +1185,10 @@
       if (badge) {
         badge.className = "badge red";
         badge.textContent = "只读 · 加载失败";
+      }
+      if (navBadge) {
+        navBadge.className = "nav-badge red";
+        navBadge.textContent = "异常";
       }
       if (notice) {
         notice.classList.remove("hidden");

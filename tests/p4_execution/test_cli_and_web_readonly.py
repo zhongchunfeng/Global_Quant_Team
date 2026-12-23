@@ -566,6 +566,11 @@ class TestWebConsoleExecutionReadonly(unittest.TestCase):
 
         html = (WC_APP_DIR / "static" / "index.html").read_text(encoding="utf-8")
         app_js = (WC_APP_DIR / "static" / "app.js").read_text(encoding="utf-8")
+        css = (WC_APP_DIR / "static" / "styles.css").read_text(encoding="utf-8")
+        self.assertIn('data-view="execution"', html, "左侧菜单缺少 P4 执行监控独立入口")
+        self.assertIn('id="view-execution"', html, "缺少 P4 执行监控独立视图容器")
+        self.assertIn('data-jump="execution"', html, "概览页快捷入口缺少 P4 执行监控跳转")
+        self.assertIn('id="nav-p4-badge"', html, "左侧菜单缺少 P4 状态徽章")
         self.assertIn('id="p4-exec-panel"', html)
         self.assertIn("P4 执行与对账监控 (只读)", html)
         panel_match = re.search(r'id="p4-exec-panel"[\s\S]*?(?=</section>)', html)
@@ -573,6 +578,18 @@ class TestWebConsoleExecutionReadonly(unittest.TestCase):
         panel_html = panel_match.group(0)
         self.assertNotIn("<form", panel_html)
         self.assertNotIn("<button", panel_html, "P4 只读监控面板严禁包含任何操作按钮")
+
+        # 顶栏防重叠 CSS 约束：左侧不可被挤扁溢出，中间独立占剩余槽位可横滑
+        topbar_left = re.search(r"\.topbar-left\s*\{[^}]*\}", css)
+        topbar_center = re.search(r"\.topbar-center\s*\{[^}]*\}", css)
+        self.assertIsNotNone(topbar_left)
+        self.assertIsNotNone(topbar_center)
+        self.assertIn("flex-shrink: 0", topbar_left.group(0))
+        self.assertIn("min-width: 0", topbar_center.group(0))
+        self.assertIn("flex: 1 1 0", topbar_center.group(0))
+
+        self.assertIn('"execution"', app_js)
+        self.assertIn("aria-current", app_js)
 
         fn_match = re.search(r"async function loadExecutionSummary\(\)[\s\S]*?\n  \}", app_js)
         self.assertIsNotNone(fn_match, "app.js 缺少 loadExecutionSummary()")
