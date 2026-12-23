@@ -37,13 +37,17 @@ def _assert_common_security_and_graph(testcase: unittest.TestCase, raw: str, wf:
     testcase.assertIn("http://172.17.0.1:8704/", raw, f"{label} 必须指向执行引擎 http://172.17.0.1:8704")
 
     # 3. 凭据与密钥红线：严禁硬编码真实飞书 Webhook URL 或 sk- / Bearer 真实密钥，且禁依赖 $env.FEISHU_WEBHOOK_URL
-    testcase.assertNotIn("$env.FEISHU_WEBHOOK_URL", raw, f"{label} 禁止依赖 $env.FEISHU_WEBHOOK_URL")
+    testcase.assertFalse("$env.FEISHU_WEBHOOK_URL" in raw, f"{label} 禁止依赖 $env.FEISHU_WEBHOOK_URL")
     testcase.assertNotRegex(raw, r"open\.feishu\.cn/open-apis/bot/v2/hook/[0-9a-f-]{16,}")
     testcase.assertNotRegex(raw, r"\bsk-[A-Za-z0-9_-]{16,}")
     testcase.assertNotRegex(raw, r"Bearer\s+[A-Za-z0-9._-]{16,}")
 
-    # 4. 所有执行引擎 /exec/* HTTP 请求必须使用 httpHeaderAuth 凭据占位
+    # 4. 所有执行引擎 :8704 HTTP 请求必须配置 continueErrorOutput；/exec/* 请求必须使用 httpHeaderAuth 凭据占位
     http_nodes = [n for n in nodes if n.get("type") == "n8n-nodes-base.httpRequest"]
+    engine_http_nodes = [n for n in http_nodes if "172.17.0.1:8704" in str(n.get("parameters", {}).get("url", ""))]
+    testcase.assertGreaterEqual(len(engine_http_nodes), 2, f"{label} 缺少 172.17.0.1:8704 HTTP 节点")
+    for n in engine_http_nodes:
+        testcase.assertEqual(n.get("onError"), "continueErrorOutput", f"{label} '{n.get('name')}' 必须配置 continueErrorOutput")
     exec_http_nodes = [n for n in http_nodes if "172.17.0.1:8704/exec/" in str(n.get("parameters", {}).get("url", ""))]
     testcase.assertGreaterEqual(len(exec_http_nodes), 2, f"{label} 缺少 /exec/* 执行引擎 HTTP 节点")
     for n in exec_http_nodes:
@@ -159,6 +163,20 @@ class TestP4N8nWorkflows(unittest.TestCase):
         split_loops = [n for n in nodes if n.get("type") == "n8n-nodes-base.splitInBatches"]
         self.assertEqual(len(split_loops), 1, "WF-03 需使用 Loop Over Items (splitInBatches) 单汇总逐策略绑定 strategy_id")
         self.assertEqual(len(eval_out0), 1)
+        loop_node = split_loops[0]
+        loop_name = loop_node["name"]
+        loop_branches = connections[loop_name]["main"]
+        self.assertEqual(len(loop_branches), 2, "splitInBatches 必须同时连接 main[0] (done) 与 main[1] (loop)")
+        self.assertEqual([e["node"] for e in loop_branches[0]], ["汇总执行结果与飞书静默判定"], "splitInBatches main[0] (done) 必须指向汇总节点")
+        self.assertEqual([e["node"] for e in loop_branches[1]], [eval_nodes[0]["name"]], "splitInBatches main[1] (loop) 必须指向下单节点")
+        for norm_name in (eval_out0[0], eval_out1[0]):
+            norm_node = next(n for n in nodes if n["name"] == norm_name)
+            norm_code = str(norm_node.get("parameters", {}).get("jsCode", ""))
+            self.assertIn(".first(1)", norm_code, f"循环体标准化节点 '{norm_name}' 必须使用 .first(1) 读取 splitInBatches loop 分支")
+            norm_out = [e["node"] for e in connections[norm_name]["main"][0]]
+            self.assertIn(loop_name, norm_out, f"循环体标准化节点 '{norm_name}' 必须回流至 '{loop_name}'")
+        summary_node = next(n for n in nodes if n["name"] == "汇总执行结果与飞书静默判定")
+        self.assertFalse(summary_node.get("executeOnce", False), "汇总 Code 节点禁止设置 executeOnce: true 以免截断多策略输入")
 
         # 3. 查询 stage='G5' 活跃策略，且检查全局风控非 FROZEN 与心跳 < 120s
         pg_queries = "\n".join(str(n.get("parameters", {}).get("query", "")) for n in nodes if n.get("type") == "n8n-nodes-base.postgres")

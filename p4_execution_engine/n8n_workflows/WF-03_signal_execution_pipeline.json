@@ -383,7 +383,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const task = $('逐策略循环执行').first().json || {};\nconst resp = $input.first().json || {};\nconst statusCode = Number(resp.statusCode || 200);\nconst body = (resp.body && typeof resp.body === 'object') ? resp.body : resp;\nconst ok = statusCode < 400 && Boolean(body.ok);\n\nreturn [{\n  json: {\n    strategy_id: String(task.strategy_id || 'unknown'),\n    magic: task.magic ?? null,\n    trace_id: String(task.trace_id || ''),\n    http_status: statusCode,\n    network_error: false,\n    ok,\n    action: String(body.action || (statusCode >= 400 ? 'http_error' : 'none')),\n    status: String(body.status || (statusCode >= 400 ? 'error' : 'unknown')),\n    hk_status: String(body.hk_status || ''),\n    reason: String(body.reason || body.detail || body.error || ''),\n    intent_id: body.intent_id || null,\n    l0_source: body.l0_source || null\n  }\n}];"
+        "jsCode": "const task = $('逐策略循环执行').first(1)?.json || {};\nconst resp = $input.first().json || {};\nconst statusCode = Number(resp.statusCode || 200);\nconst body = (resp.body && typeof resp.body === 'object') ? resp.body : resp;\nconst ok = statusCode < 400 && Boolean(body.ok);\n\nreturn [{\n  json: {\n    strategy_id: String(task.strategy_id || 'unknown'),\n    magic: task.magic ?? null,\n    trace_id: String(task.trace_id || ''),\n    http_status: statusCode,\n    network_error: false,\n    ok,\n    action: String(body.action || (statusCode >= 400 ? 'http_error' : 'none')),\n    status: String(body.status || (statusCode >= 400 ? 'error' : 'unknown')),\n    hk_status: String(body.hk_status || ''),\n    reason: String(body.reason || body.detail || body.error || ''),\n    intent_id: body.intent_id || null,\n    l0_source: body.l0_source || null\n  }\n}];"
       },
       "id": "wf03-normalize-http-item",
       "name": "标准化单策略执行结果",
@@ -396,7 +396,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const task = $('逐策略循环执行').first().json || {};\nconst err = $input.first().json || {};\nconst msg = String(err.error?.message || err.message || 'NETWORK_DISPATCH_ERROR').slice(0, 240);\n\nreturn [{\n  json: {\n    strategy_id: String(task.strategy_id || 'unknown'),\n    magic: task.magic ?? null,\n    trace_id: String(task.trace_id || ''),\n    http_status: 502,\n    network_error: true,\n    ok: false,\n    action: 'dispatch_error',\n    status: 'error',\n    hk_status: '',\n    reason: msg,\n    intent_id: null,\n    l0_source: null\n  }\n}];"
+        "jsCode": "const task = $('逐策略循环执行').first(1)?.json || {};\nconst err = $input.first().json || {};\nconst msg = String(err.error?.message || err.message || 'NETWORK_DISPATCH_ERROR').slice(0, 240);\n\nreturn [{\n  json: {\n    strategy_id: String(task.strategy_id || 'unknown'),\n    magic: task.magic ?? null,\n    trace_id: String(task.trace_id || ''),\n    http_status: 502,\n    network_error: true,\n    ok: false,\n    action: 'dispatch_error',\n    status: 'error',\n    hk_status: '',\n    reason: msg,\n    intent_id: null,\n    l0_source: null\n  }\n}];"
       },
       "id": "wf03-normalize-net-err-item",
       "name": "标准化单策略网络异常",
@@ -415,7 +415,6 @@
       "name": "汇总执行结果与飞书静默判定",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "executeOnce": true,
       "position": [
         2820,
         -240
