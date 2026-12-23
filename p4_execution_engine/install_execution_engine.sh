@@ -15,6 +15,7 @@ EXEC_APP_DIR="${APP_DIR}/p4_execution_engine"
 ENV_DIR="/etc/quant-bridge"
 ENV_FILE="${ENV_DIR}/execution.env"
 LOG_DIR="/var/log/quant-exec"
+SANDBOX_TMP_DIR="/var/lib/quant-exec/tmp"
 SERVICE_FILE="/etc/systemd/system/quant-exec.service"
 
 BIND_HOST="${EXEC_BIND_HOST:-172.17.0.1}"
@@ -51,13 +52,15 @@ echo "[1/5] 校验非 root 专用服务账号 ${SERVICE_USER}..."
 if ! id -u "${SERVICE_USER}" >/dev/null 2>&1; then
   sudo useradd --system --no-create-home --shell /usr/sbin/nologin "${SERVICE_USER}"
 fi
+# 安全说明：将 quant_exec 加入 docker 组具等效宿主机 root 权限风险（供调用 --network=none 沙箱）。
+# 后续环境允许时建议迁移至 rootless Docker 或独立受控沙箱代理，收敛宿主机暴露面。
 if getent group docker >/dev/null 2>&1; then
   sudo usermod -aG docker "${SERVICE_USER}"
 fi
 
 echo "[2/5] 同步执行引擎与同源回测核心模块至 ${APP_DIR}..."
 sudo install -d -m 755 -o root -g root "${APP_DIR}" "${EXEC_APP_DIR}" "${BT_APP_DIR}"
-sudo install -d -m 750 -o "${SERVICE_USER}" -g "${SERVICE_USER}" "${LOG_DIR}"
+sudo install -d -m 750 -o "${SERVICE_USER}" -g "${SERVICE_USER}" "${LOG_DIR}" "${SANDBOX_TMP_DIR}"
 sudo install -d -m 700 -o root -g root "${ENV_DIR}"
 
 for f in eval_latest_signal.py nuc_execution_engine.py; do
@@ -80,25 +83,28 @@ EXEC_AUTH_TOKEN=${EXEC_TOKEN}
 BRIDGE_EXEC_HMAC_SECRET=
 HK_BRIDGE_URL=http://100.64.0.1:8700
 NUC_RELAY_URL=http://172.17.0.1:8701
-RELAY_TOKEN=
+RELAY_AUTH_TOKEN=
 FRM_RISK_GATE_URL=http://172.17.0.1:8703/api/v1/quant-team/risk-gate
 FRM_SERVICE_TOKEN=
 GITEA_URL=http://127.0.0.1:3001
 GITEA_REPO=quant_cio/quant-strategies
 GITEA_TOKEN=
 PG_CONTAINER=n8n_postgres
+PG_USER=quant_app
 SANDBOX_IMAGE=python:3.12-alpine
+SANDBOX_TMP_BASE=${SANDBOX_TMP_DIR}
 FEISHU_WEBHOOK_URL=
 LOG_LEVEL=INFO
 EOF
-  sudo install -m 600 -o "${SERVICE_USER}" -g "${SERVICE_USER}" "${TMP_ENV}" "${ENV_FILE}"
+  # 归属 root:root 且 600：由 systemd PID 1 加载 EnvironmentFile 后再降权到非 root 服务用户，防止进程被控直读磁盘密钥
+  sudo install -m 600 -o root -g root "${TMP_ENV}" "${ENV_FILE}"
   rm -f "${TMP_ENV}"
   trap - EXIT
   echo "WARN: 已生成 ${ENV_FILE}，请手动填入 BRIDGE_EXEC_HMAC_SECRET 等独立密钥后重启服务。"
 else
-  sudo chown "${SERVICE_USER}:${SERVICE_USER}" "${ENV_FILE}"
+  sudo chown root:root "${ENV_FILE}"
   sudo chmod 600 "${ENV_FILE}"
-  echo "INFO: 保留既有 ${ENV_FILE} 并收紧权限为 600。"
+  echo "INFO: 保留既有 ${ENV_FILE} 并收紧属主 root:root 与权限 600。"
 fi
 
 echo "[4/5] 写入非 root systemd 服务单元 ${SERVICE_FILE}..."
@@ -123,8 +129,8 @@ RestartSec=3
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
-PrivateTmp=true
-ReadWritePaths=${LOG_DIR}
+# 严禁开启 PrivateTmp=true，否则宿主机 dockerd 无法绑定挂载沙箱临时目录 ${SANDBOX_TMP_DIR}
+ReadWritePaths=${LOG_DIR} ${SANDBOX_TMP_DIR}
 StandardOutput=append:${LOG_DIR}/engine.log
 StandardError=append:${LOG_DIR}/engine.err.log
 

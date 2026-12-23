@@ -268,7 +268,11 @@ def evaluate_latest_signal(payload: dict[str, Any]) -> dict[str, Any]:
     use_local = force_local or (allow_local and shutil.which("docker") is None)
     timeout_sec = int(payload.get("timeout_sec", 30))
 
-    tmpdir = tempfile.mkdtemp(prefix="quant_live_sig_")
+    # 宿主机 dockerd 挂载需要宿主机可见临时父目录（避开 systemd PrivateTmp 隔离）
+    tmp_base = os.environ.get("SANDBOX_TMP_BASE", "").strip() or None
+    if tmp_base:
+        os.makedirs(tmp_base, mode=0o750, exist_ok=True)
+    tmpdir = tempfile.mkdtemp(prefix="quant_live_sig_", dir=tmp_base)
     try:
         strategy_path = _copy_sandbox_bundle(tmpdir, str(source))
         job_input = {

@@ -153,6 +153,16 @@ class FakePG:
             "kill_criteria": {"backtest_max_dd_pct": 2.0},
         }
         self.gate_artifact: dict[str, Any] | None = _make_gate_artifact(SAMPLE_STRATEGY_SOURCE)
+        self.hitl_signoff: dict[str, Any] | None = {
+            "id": 101,
+            "trace_id": "hitl-tr-1",
+            "ref_id": "xau_demo_v1",
+            "actor": "human_cio",
+            "defense_line": "HITL_HUMAN",
+            "hitl_status": "approved_by_human",
+            "veto_flag": False,
+            "ts": "2026-12-22T10:00:00Z",
+        }
         self.symbol_spec: dict[str, Any] = _sample_spec()
         self.bars: list[dict[str, Any]] = _sample_bars(count=5, start_ts=1_760_000_000, step=3600)
         self.pg_risk_row: dict[str, Any] | None = {
@@ -204,6 +214,8 @@ class FakePG:
             return json.dumps(self.strategy) if self.strategy else ""
         if "SELECT /* GATE_ARTIFACT */" in upper:
             return json.dumps(self.gate_artifact) if self.gate_artifact else ""
+        if "SELECT /* HITL_SIGNOFF */" in upper:
+            return json.dumps(self.hitl_signoff) if self.hitl_signoff else ""
         if "SELECT /* SYMBOL_SPEC */" in upper:
             return json.dumps(self.symbol_spec) if self.symbol_spec else ""
         if "SELECT /* MARKET_BARS */" in upper:
@@ -416,6 +428,7 @@ class TestExecutionEngineService(unittest.TestCase):
         svc = eng.ExecutionEngineService(
             pg_query=pg.query,
             gitea_fetcher=lambda _path, _ref: source,
+            gitea_branch_checker=lambda _commit: True,
             frm_fetcher=_frm_fetch,
             hk_request=_hk_request,
             sandbox_evaluator=lambda payload: eval_latest_signal.evaluate_latest_signal(
@@ -445,21 +458,37 @@ class TestExecutionEngineService(unittest.TestCase):
 
     def test_l2_blocks_non_g5_missing_hitl_and_research_only_symbol(self) -> None:
         cases = [
-            ("non_g5", {"stage": "G4"}, _make_gate_artifact(SAMPLE_STRATEGY_SOURCE), _sample_spec(), "STRATEGY_STAGE_NOT_G5"),
-            ("no_hitl", {"stage": "G5"}, _make_gate_artifact(SAMPLE_STRATEGY_SOURCE, hitl_approved=False), _sample_spec(), "MISSING_HITL_SIGN_OFF"),
-            ("research_only", {"stage": "G5"}, _make_gate_artifact(SAMPLE_STRATEGY_SOURCE), _sample_spec(status="research_only"), "SYMBOL_NOT_TRADEABLE"),
+            ("non_g5", {"stage": "G4"}, _make_gate_artifact(SAMPLE_STRATEGY_SOURCE), _sample_spec(), "approved", "STRATEGY_STAGE_NOT_G5"),
+            ("no_hitl", {"stage": "G5"}, _make_gate_artifact(SAMPLE_STRATEGY_SOURCE, hitl_approved=True), _sample_spec(), "missing", "MISSING_HITL_SIGN_OFF"),
+            ("revoked_hitl", {"stage": "G5"}, _make_gate_artifact(SAMPLE_STRATEGY_SOURCE, hitl_approved=True), _sample_spec(), "rejected", "MISSING_HITL_SIGN_OFF"),
+            ("research_only", {"stage": "G5"}, _make_gate_artifact(SAMPLE_STRATEGY_SOURCE), _sample_spec(status="research_only"), "approved", "SYMBOL_NOT_TRADEABLE"),
         ]
-        for label, strat_patch, ga, spec, expected_code in cases:
+        for label, strat_patch, ga, spec, hitl_mode, expected_code in cases:
             with self.subTest(label=label):
                 pg = FakePG()
                 pg.strategy.update(strat_patch)
                 pg.gate_artifact = ga
                 pg.symbol_spec = spec
+                if hitl_mode == "missing":
+                    pg.hitl_signoff = None
+                elif hitl_mode == "rejected":
+                    pg.hitl_signoff = {
+                        "id": 102,
+                        "trace_id": "hitl-tr-2",
+                        "ref_id": "xau_demo_v1",
+                        "actor": "human_cio",
+                        "defense_line": "HITL_HUMAN",
+                        "hitl_status": "rejected_by_human",
+                        "veto_flag": True,
+                        "ts": "2026-12-23T01:00:00Z",
+                    }
                 svc, hk_calls, _ = self._build_service(pg)
                 res = svc.evaluate_and_dispatch({"strategy_id": "xau_demo_v1"})
                 self.assertFalse(res["ok"])
                 self.assertIn(expected_code, res.get("reasons", []))
                 self.assertEqual(len(hk_calls), 0)
+                if hitl_mode in ("missing", "rejected"):
+                    self.assertTrue(any("agent_decision_log" in sql and "human_cio" in sql for sql, _ in pg.sql_log))
 
     def test_l0_scales_lots_halts_new_and_reverse_on_crisis_allows_reduce_only_and_falls_back_to_pg(self) -> None:
         # 1) 6桶列表缩放 (STRESS, COMMODITY=0.5)
@@ -707,6 +736,8 @@ class TestExecutionEngineService(unittest.TestCase):
         res = svc.sync_risk_context()
         self.assertTrue(res["ok"])
         all_sql = "\n".join(sql for sql, _ in pg.sql_log)
+        self.assertIn("WITH u AS (", all_sql)
+        self.assertNotIn("FROM (\n  INSERT INTO symbol_microstructure", all_sql)
         self.assertIn("symbol_microstructure", all_sql)
         self.assertIn("M15", all_sql)
         self.assertIn("30 days", all_sql)
@@ -810,6 +841,185 @@ class TestExecutionEngineService(unittest.TestCase):
         self.assertEqual(hk_calls[1][1], "/exec/admin/unlock")
         all_sql = "\n".join(sql for sql, _ in pg.sql_log)
         self.assertGreaterEqual(all_sql.count("HITL_HUMAN"), 2)
+
+    def test_psql_begin_commit_parsing_active_open_cte_and_dangling_pending(self) -> None:
+        self.assertEqual(eng._parse_persist_gate("BEGIN\nDO\nACQUIRED\nCOMMIT\n"), "ACQUIRED")
+        self.assertEqual(eng._parse_persist_gate("BEGIN\nDO\nBLOCKED_CONCURRENT_CAP\nCOMMIT\n"), "BLOCKED_CONCURRENT_CAP")
+        self.assertEqual(eng._parse_persist_gate("BEGIN\nDO\nTERMINAL:filled\nCOMMIT\n"), "TERMINAL:filled")
+        self.assertEqual(eng._parse_persist_gate("BEGIN\nDO\nINSERT 0 1\nCOMMIT\n"), "BLOCKED_CONCURRENT_CAP")
+
+        pg = FakePG()
+        orig_q = pg.query
+
+        def _psql_wrapped(sql: str, psql_vars: dict[str, str] | None = None) -> str:
+            res = orig_q(sql, psql_vars)
+            if "pg_advisory_xact_lock(9041003)" in sql:
+                return "BEGIN\nDO\nACQUIRED\nCOMMIT"
+            return res
+
+        pg.query = _psql_wrapped  # type: ignore[method-assign]
+        svc, hk_calls, _ = self._build_service(pg)
+        out = svc.evaluate_and_dispatch({"strategy_id": "xau_demo_v1"})
+        self.assertTrue(out["ok"])
+        self.assertEqual(len(hk_calls), 1)
+        lock_sql = next(sql for sql, _ in pg.sql_log if "pg_advisory_xact_lock(9041003)" in sql)
+        self.assertIn("latest_filled AS (", lock_sql)
+        self.assertIn("active_open AS (", lock_sql)
+        self.assertIn("ORDER BY ei.strategy_id, ei.magic, ei.symbol, ei.bar_time DESC, ei.updated_at DESC", lock_sql)
+        self.assertIn("'sent',", lock_sql)
+        self.assertNotIn("promoted AS (", lock_sql)
+        self.assertIn("WHERE NOT (strategy_id = 'xau_demo_v1' AND magic = 41001 AND symbol = 'XAUUSD-ECN')", lock_sql)
+
+        # reconcile 同时覆盖 status IN ('pending', 'sent') 与 bar_time DESC 排序
+        pg2 = FakePG()
+        svc2, _, _ = self._build_service(pg2)
+        svc2.reconcile()
+        rec_sql = "\n".join(sql for sql, _ in pg2.sql_log)
+        self.assertIn("WHERE status IN ('pending', 'sent')", rec_sql)
+        self.assertIn("ORDER BY magic, symbol, bar_time DESC, updated_at DESC", rec_sql)
+
+    def test_crisis_allows_same_direction_reduce(self) -> None:
+        pg = FakePG()
+        # base_risk=0.0025 => 10000*0.0025/250 = 0.10 lot；当前持多 0.20 => 同向纯减仓 reduce (0.10 < 0.20)
+        pg.gate_artifact = _make_gate_artifact(SAMPLE_STRATEGY_SOURCE)
+        pg.gate_artifact["payload"]["params"]["risk_fraction"] = 0.0025
+        pg.symbol_spec["max_lots_cap"] = 0.50
+        svc, hk_calls, _ = self._build_service(
+            pg,
+            frm_resp={"regime": "CRISIS", "global_position_scale": 0.0, "trading_halt_recommended": True, "bucket_risk_gates": []},
+            snapshot={
+                "equity": 10000.0,
+                "positions_by_magic": {"41001": [{"ticket": 88, "symbol": "XAUUSD-ECN", "type": "BUY", "volume": 0.20, "sl": 2640.0}]},
+            },
+        )
+        res = svc.evaluate_and_dispatch({"strategy_id": "xau_demo_v1"})
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["action"], "reduce")
+        self.assertEqual(len(hk_calls), 1)
+        sent = json.loads(hk_calls[0][2].decode("utf-8"))
+        self.assertTrue(sent["reduce_only"])
+        self.assertEqual(sent["action"], "reduce")
+        self.assertAlmostEqual(sent["target_lots"], 0.10, places=4)
+
+    def test_tca_matches_intent_by_order_ticket_and_deal_ticket(self) -> None:
+        pg = FakePG()
+        pg.intent_price_map = [
+            {"intent_id": "int_by_order", "strategy_id": "xau_demo_v1", "expected_price": 2650.00, "order_ticket": "81001", "deal_ticket": None},
+            {"intent_id": "int_by_deal", "strategy_id": "xau_demo_v1", "expected_price": 2660.00, "order_ticket": None, "deal_ticket": "91002"},
+        ]
+
+        def _hk(method: str, path: str, _body: bytes) -> tuple[int, dict[str, Any]]:
+            if method == "GET" and path.startswith("/exec/deals"):
+                return 200, {
+                    "deals": [
+                        {"ticket": 91001, "order": 81001, "position_id": 71001, "magic": 41001, "symbol": "XAUUSD-ECN", "type": 0, "entry": 0, "volume": 0.02, "price": 2650.15, "profit": 0.0, "swap": 0.0, "commission": 0.0, "time": 1_760_018_000, "comment": "mt5_auto"},
+                        {"ticket": 91002, "order": 81099, "position_id": 71002, "magic": 41001, "symbol": "XAUUSD-ECN", "type": 1, "entry": 1, "volume": 0.02, "price": 2659.80, "profit": 0.0, "swap": 0.0, "commission": 0.0, "time": 1_760_018_010, "comment": ""},
+                    ]
+                }
+            return 200, {"ok": True}
+
+        svc, _, _ = self._build_service(pg, hk_handler=_hk)
+        res = svc.reconcile()
+        self.assertEqual(res["deals_ingested"], 2)
+        by_ticket = {d["deal_ticket"]: d for d in res["tca_deals"]}
+        self.assertEqual(by_ticket[91001]["intent_id"], "int_by_order")
+        self.assertAlmostEqual(by_ticket[91001]["slippage_points"], 15.0, places=2)
+        self.assertEqual(by_ticket[91002]["intent_id"], "int_by_deal")
+        self.assertAlmostEqual(by_ticket[91002]["slippage_points"], 20.0, places=2)
+
+    def test_hk_dispatch_exception_keeps_sent_and_returns_502(self) -> None:
+        pg = FakePG()
+
+        def _boom(_method: str, path: str, _body: bytes) -> tuple[int, dict[str, Any]]:
+            if path == "/exec/intent":
+                raise TimeoutError("hk read timeout")
+            return 200, {"ok": True}
+
+        svc, _, alerts = self._build_service(pg, hk_handler=_boom)
+        server = eng.create_http_server("127.0.0.1", 0, service=svc, auth_token="tok-502")
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request(
+                "POST",
+                "/exec/evaluate-and-dispatch",
+                body=json.dumps({"strategy_id": "xau_demo_v1"}).encode("utf-8"),
+                headers={"Authorization": "Bearer tok-502", "Content-Type": "application/json"},
+            )
+            resp = conn.getresponse()
+            body = json.loads(resp.read().decode("utf-8"))
+            conn.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        self.assertEqual(resp.status, 502)
+        self.assertFalse(body["ok"])
+        self.assertEqual(body["status"], "sent")
+        self.assertEqual(body["reason"], "HK_DISPATCH_ERROR")
+        self.assertTrue(len(alerts) >= 1)
+        all_sql = "\n".join(sql for sql, _ in pg.sql_log)
+        self.assertIn(b"hk_dispatch_exception".hex(), all_sql)
+        self.assertIn("HK_DISPATCH_ERROR:TimeoutError".encode("utf-8").hex(), all_sql)
+        self.assertNotIn("SET status = 'rejected'", all_sql)
+
+    def test_gitea_non_main_commit_blocked_and_add_retains_cross_symbol_exposure(self) -> None:
+        pg = FakePG()
+        svc, hk_calls, alerts = self._build_service(pg)
+        svc._gitea_branch_checker = lambda _commit: False  # type: ignore[attr-defined]
+        res = svc.evaluate_and_dispatch({"strategy_id": "xau_demo_v1"})
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["reason"], "COMMIT_NOT_IN_MAIN")
+        self.assertEqual(len(hk_calls), 0)
+        self.assertTrue(len(alerts) >= 1)
+
+        # action='add' 时仅排除同 (strategy_id, magic, symbol) 旧仓位，保留同策略在其他 symbol 上的敞口
+        guard = eng.L2PortfolioRiskGuard()
+        ok_add, reasons_add, meta_add = guard.evaluate(
+            strategy={"strategy_id": "xau_demo_v1", "magic": 41001, "stage": "G5"},
+            gate_artifact=_make_gate_artifact(SAMPLE_STRATEGY_SOURCE),
+            symbol_spec=_sample_spec(symbol="XAUUSD-ECN", asset_class="METAL", blackout_tags=["USD_MACRO"]),
+            action="add",
+            reduce_only=False,
+            candidate_risk_pct=0.6,
+            target_direction=1,
+            portfolio_state={"status": "ACTIVE", "current_dd_pct": 0.0, "hwm_equity": 10000.0},
+            strategy_state={"status": "ACTIVE", "current_dd_pct": 0.0},
+            open_exposures=[
+                # 同 (strategy_id, magic, symbol)：会被本次 0.6% 目标总敞口替换，不双算
+                {"strategy_id": "xau_demo_v1", "magic": 41001, "symbol": "XAUUSD-ECN", "direction": 1, "risk_pct": 0.3, "blackout_tags": ["USD_MACRO"], "asset_class": "METAL"},
+                # 同 strategy_id 但另一品种 NAS100.：必须保留累加 -> 0.5% + 0.6% = 1.1% > 1.0%！
+                {"strategy_id": "xau_demo_v1", "magic": 41001, "symbol": "NAS100.", "direction": 1, "risk_pct": 0.5, "blackout_tags": ["USD_MACRO"], "asset_class": "INDEX"},
+            ],
+            backtest_max_dd_pct=3.0,
+            equity=10000.0,
+        )
+        self.assertFalse(ok_add)
+        self.assertIn("CORRELATED_MACRO_RISK_CAP_EXCEEDED", reasons_add)
+        self.assertAlmostEqual(meta_add["correlated_macro_risk_after_pct"], 1.1, places=4)
+
+    def test_security_hardening_script_env_and_default_pg_user(self) -> None:
+        script_text = (EXEC_DIR / "install_execution_engine.sh").read_text(encoding="utf-8")
+        self.assertIn("PG_USER=quant_app", script_text)
+        self.assertIn("RELAY_AUTH_TOKEN=", script_text)
+        self.assertIn("SANDBOX_TMP_BASE=${SANDBOX_TMP_DIR}", script_text)
+        self.assertIn("ReadWritePaths=${LOG_DIR} ${SANDBOX_TMP_DIR}", script_text)
+        self.assertIn("chown root:root \"${ENV_FILE}\"", script_text)
+        self.assertIn("install -m 600 -o root -g root", script_text)
+        active_lines = [ln.strip() for ln in script_text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        self.assertNotIn("PrivateTmp=true", active_lines)
+
+        eval_text = (EXEC_DIR / "eval_latest_signal.py").read_text(encoding="utf-8")
+        self.assertIn("SANDBOX_TMP_BASE", eval_text)
+
+        eng_text = (EXEC_DIR / "nuc_execution_engine.py").read_text(encoding="utf-8")
+        self.assertNotIn("POSTGRES_USER", eng_text.split("printenv")[1] if "printenv" in eng_text else "")
+        self.assertNotIn('printenv", "POSTGRES_USER', eng_text)
+        self.assertIn('os.environ.get("PG_USER", "quant_app")', eng_text)
+        self.assertIn('"-q"', eng_text)
+        self.assertIn("RELAY_AUTH_TOKEN", eng_text)
 
 
 class TestHTTPServerAndConfig(unittest.TestCase):

@@ -244,16 +244,56 @@ def _extract_macro_tags(symbol_spec: dict[str, Any]) -> set[str]:
     return {f"ASSET:{asset_class}"} if asset_class else set()
 
 
-def _has_hitl_signoff(gate_artifact: dict[str, Any] | None) -> bool:
+def _is_valid_hitl_signoff(hitl_signoff: dict[str, Any] | None) -> bool:
+    """校验来自权威只追加表 agent_decision_log 的最新 HITL_HUMAN 签字记录。"""
+    if not hitl_signoff or not isinstance(hitl_signoff, dict):
+        return False
+    if str(hitl_signoff.get("actor") or "") != "human_cio":
+        return False
+    if str(hitl_signoff.get("defense_line") or "") != "HITL_HUMAN":
+        return False
+    if bool(hitl_signoff.get("veto_flag", False)):
+        return False
+    return str(hitl_signoff.get("hitl_status") or "") == "approved_by_human"
+
+
+def _has_hitl_signoff(
+    gate_artifact: dict[str, Any] | None,
+    hitl_signoff: dict[str, Any] | None = None,
+) -> bool:
+    """优先依据 agent_decision_log 权威记录校验，不再仅信任可 UPDATE 的 gate_artifact.payload。"""
+    if hitl_signoff is not None:
+        return _is_valid_hitl_signoff(hitl_signoff)
     if not gate_artifact or not isinstance(gate_artifact, dict):
         return False
     payload = gate_artifact.get("payload") if isinstance(gate_artifact.get("payload"), dict) else {}
     defense_line = str(payload.get("defense_line") or gate_artifact.get("defense_line") or "")
     hitl_status = str(payload.get("hitl_status") or gate_artifact.get("hitl_status") or "")
-    approved_flag = bool(payload.get("hitl_approved", False))
     if defense_line != "HITL_HUMAN":
         return False
-    return hitl_status == "approved_by_human" or approved_flag
+    return hitl_status == "approved_by_human"
+
+
+def _parse_persist_gate(raw: str) -> str:
+    """容错解析 psql 事务输出（跳过 BEGIN/COMMIT/空行/命令标签），识别锁内门禁判定结果。"""
+    ignored_exact = {"BEGIN", "COMMIT", "ROLLBACK", "DO", "SELECT"}
+    for line in reversed((raw or "").splitlines()):
+        cleaned = line.strip()
+        if not cleaned or cleaned.upper() in ignored_exact:
+            continue
+        if cleaned.startswith(("INSERT ", "UPDATE ", "DELETE ", "SELECT ")):
+            continue
+        if cleaned == "BLOCKED_CONCURRENT_CAP":
+            return "BLOCKED_CONCURRENT_CAP"
+        if cleaned == "ACQUIRED":
+            return "ACQUIRED"
+        if cleaned.startswith("TERMINAL:"):
+            return cleaned
+        if cleaned in ("filled", "partial", "rejected", "expired", "reconcile_mismatch", "emergency_closed"):
+            return f"TERMINAL:{cleaned}"
+        if cleaned in ("pending", "sent", "1"):
+            return "ACQUIRED"
+    return "BLOCKED_CONCURRENT_CAP"
 
 
 def _calc_dd_pct(state: dict[str, Any] | None, current_equity: float) -> float:
@@ -341,6 +381,7 @@ class L2PortfolioRiskGuard:
         open_exposures: list[dict[str, Any]],
         backtest_max_dd_pct: float | None = None,
         equity: float = 0.0,
+        hitl_signoff: dict[str, Any] | None = None,
     ) -> tuple[bool, list[str], dict[str, Any]]:
         reasons: list[str] = []
         warnings: list[str] = []
@@ -378,8 +419,10 @@ class L2PortfolioRiskGuard:
                 port_status=port_status,
                 strat_status=strat_status,
                 reasons=reasons,
+                hitl_signoff=hitl_signoff,
             )
             total_risk, corr_risk = self._check_exposure_caps(
+                strategy=strategy,
                 symbol_spec=symbol_spec,
                 target_direction=target_direction,
                 candidate_risk_pct=candidate_risk_pct,
@@ -416,10 +459,11 @@ class L2PortfolioRiskGuard:
         port_status: str,
         strat_status: str,
         reasons: list[str],
+        hitl_signoff: dict[str, Any] | None = None,
     ) -> None:
         if str(strategy.get("stage") or "").upper() != "G5":
             reasons.append("STRATEGY_STAGE_NOT_G5")
-        if not _has_hitl_signoff(gate_artifact):
+        if not _has_hitl_signoff(gate_artifact, hitl_signoff=hitl_signoff):
             reasons.append("MISSING_HITL_SIGN_OFF")
         if str(symbol_spec.get("status") or "").lower() not in ("paper_demo", "live"):
             reasons.append("SYMBOL_NOT_TRADEABLE")
@@ -431,6 +475,7 @@ class L2PortfolioRiskGuard:
     def _check_exposure_caps(
         self,
         *,
+        strategy: dict[str, Any],
         symbol_spec: dict[str, Any],
         target_direction: int,
         candidate_risk_pct: float,
@@ -438,9 +483,18 @@ class L2PortfolioRiskGuard:
         reasons: list[str],
     ) -> tuple[float, float]:
         cand_tags = _extract_macro_tags(symbol_spec)
+        cand_sid = str(strategy.get("strategy_id") or "")
+        cand_magic = int(strategy.get("magic") or 0)
+        cand_symbol = str(symbol_spec.get("symbol") or "")
         total_open = 0.0
         same_dir_macro = 0.0
         for exp in open_exposures:
+            # 仅扣除即将被本次新目标总敞口替换的同一 (strategy_id, magic, symbol) 旧仓位，保留同策略跨品种敞口
+            exp_sid = str(exp.get("strategy_id") or "")
+            exp_symbol = str(exp.get("symbol") or "")
+            exp_magic = int(exp.get("magic")) if exp.get("magic") is not None else cand_magic
+            if cand_sid and cand_symbol and exp_sid == cand_sid and exp_symbol == cand_symbol and exp_magic == cand_magic:
+                continue
             r_pct = float(exp.get("risk_pct", 0.0) or 0.0)
             total_open += r_pct
             if int(exp.get("direction", 0) or 0) != int(target_direction):
@@ -459,19 +513,11 @@ class L2PortfolioRiskGuard:
 
 def _default_pg_query(sql: str, psql_vars: dict[str, str] | None = None) -> str:
     pg_container = os.environ.get("PG_CONTAINER", "n8n_postgres")
-    pg_user = os.environ.get("PG_USER", "").strip()
-    if not pg_user:
-        user_res = subprocess.run(
-            ["docker", "exec", pg_container, "printenv", "POSTGRES_USER"],
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=10,
-        )
-        pg_user = user_res.stdout.strip()
+    # CISA 最小特权：默认固定最小权限应用账号 quant_app，严禁回落读取容器 POSTGRES_USER 超级用户
+    pg_user = os.environ.get("PG_USER", "quant_app").strip() or "quant_app"
     cmd = [
         "docker", "exec", "-i", pg_container,
-        "psql", "-v", "ON_ERROR_STOP=1",
+        "psql", "-q", "-v", "ON_ERROR_STOP=1",
         "-U", pg_user, "-d", "quant_ops",
         "-t", "-A",
     ]
@@ -493,6 +539,35 @@ def _default_gitea_fetcher(file_path: str, ref: str) -> str:
     req = urllib.request.Request(url, headers=headers, method="GET")
     with urllib.request.urlopen(req, timeout=15) as resp:
         return resp.read().decode("utf-8")
+
+
+def _default_gitea_branch_checker(git_commit: str) -> bool:
+    """校验 git_commit 是否属于 Gitea 受保护 main 分支历史（Fail-closed）。"""
+    commit = str(git_commit or "").strip()
+    if not re.match(r"^[0-9a-fA-F]{7,64}$", commit):
+        return False
+    gitea_url = os.environ.get("GITEA_URL", "http://127.0.0.1:3001").rstrip("/")
+    gitea_repo = os.environ.get("GITEA_REPO", "quant_cio/quant-strategies")
+    gitea_token = os.environ.get("GITEA_TOKEN", "").strip()
+    headers = {"Authorization": f"token {gitea_token}"} if gitea_token else {}
+
+    branch_url = f"{gitea_url}/api/v1/repos/{gitea_repo}/branches/main"
+    try:
+        req = urllib.request.Request(branch_url, headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            branch_info = parse_json_strict(resp.read())
+        head_id = str((branch_info.get("commit") or {}).get("id") or "").lower()
+        if head_id and (head_id == commit.lower() or head_id.startswith(commit.lower())):
+            return True
+        cmp_url = f"{gitea_url}/api/v1/repos/{gitea_repo}/compare/main...{urllib.parse.quote(commit)}"
+        req_cmp = urllib.request.Request(cmp_url, headers=headers, method="GET")
+        with urllib.request.urlopen(req_cmp, timeout=10) as resp:
+            cmp_info = parse_json_strict(resp.read())
+        total_commits = cmp_info.get("total_commits")
+        return isinstance(total_commits, int) and total_commits == 0
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("校验 Gitea main 分支归属失败（Fail-closed 拒单）: commit=%s err=%s", commit, exc)
+        return False
 
 
 def _default_frm_fetcher() -> dict[str, Any]:
@@ -563,9 +638,11 @@ class ExecutionEngineService:
         alert_sender: Callable[[str, str], None] | None = None,
         clock: Callable[[], int] | None = None,
         exec_hmac_secret: bytes | None = None,
+        gitea_branch_checker: Callable[[str], bool] | None = None,
     ) -> None:
         self._pg_query = pg_query
         self._gitea_fetcher = gitea_fetcher
+        self._gitea_branch_checker = gitea_branch_checker or _default_gitea_branch_checker
         self._frm_fetcher = frm_fetcher
         self._hk_request = hk_request
         self._sandbox_evaluator = sandbox_evaluator
@@ -764,7 +841,7 @@ SELECT /* L0_LATEST */ row_to_json(t)::text FROM (
         """滚动刷新近 30 日 M15 微观结构基线，并将三类风控上下文同步至 HK。"""
         now_ts = self._clock()
         refresh_sql = """
-SELECT /* REFRESH_MICROSTRUCTURE */ count(*) FROM (
+WITH u AS (
   INSERT INTO symbol_microstructure (
     symbol, hour_utc, window_days, median_spread, p95_spread, avg_tick_volume, sample_count, updated_at
   )
@@ -789,7 +866,8 @@ SELECT /* REFRESH_MICROSTRUCTURE */ count(*) FROM (
     sample_count = EXCLUDED.sample_count,
     updated_at = now()
   RETURNING 1
-) u;
+)
+SELECT /* REFRESH_MICROSTRUCTURE */ count(*) FROM u;
 """
         refreshed_raw = self._pg_query(refresh_sql, None)
         refreshed_rows = int((refreshed_raw or "0").splitlines()[-1].strip())
@@ -954,6 +1032,21 @@ SELECT /* SYMBOL_SPEC */ row_to_json(t)::text FROM (
             )
             return None, "SOURCE_SHA256_MISMATCH"
 
+        if not self._gitea_branch_checker(git_commit):
+            self._record_audit(
+                trace_id=trace_id,
+                workflow_id="WF-03",
+                ref_id=strategy_id,
+                actor="nuc_execution_engine",
+                action="verify_main_branch",
+                strategy_id=strategy_id,
+                defense_line="OPS_EXEC",
+                veto_flag=True,
+                verdict={"reason": "COMMIT_NOT_IN_MAIN", "git_commit": git_commit, "file_path": file_path},
+            )
+            self._alert("非法分支源码拦截 (P0)", f"strategy={strategy_id} commit={git_commit} 不在受保护 main 分支")
+            return None, "COMMIT_NOT_IN_MAIN"
+
         source = self._gitea_fetcher(file_path, git_commit)
         actual_sha = hashlib.sha256(source.encode("utf-8")).hexdigest().lower()
         if not hmac.compare_digest(actual_sha, expected_sha):
@@ -1011,6 +1104,23 @@ FROM (
             logger.warning("读取 PIT L0 历史失败（降级空列表）: %s", exc)
             return []
 
+    def _fetch_latest_hitl_signoff(self, strategy_id: str) -> dict[str, Any] | None:
+        """从权威不可篡改表 agent_decision_log 查询最新人类 CIO 签字判决。"""
+        sid = _safe_identifier(strategy_id, "strategy_id")
+        sql = """
+SELECT /* HITL_SIGNOFF */ row_to_json(t)::text FROM (
+  SELECT id, trace_id, ref_id, actor, defense_line, hitl_status, veto_flag, ts
+  FROM agent_decision_log
+  WHERE ref_id = :'sid'
+    AND actor = 'human_cio'
+    AND defense_line = 'HITL_HUMAN'
+  ORDER BY ts DESC, id DESC
+  LIMIT 1
+) t;
+"""
+        row = self._query_json(sql, {"sid": sid}, default=None)
+        return row if isinstance(row, dict) else None
+
     def _persist_pending_intent_locked(
         self,
         intent: dict[str, Any],
@@ -1018,13 +1128,14 @@ FROM (
         reduce_only: bool,
         symbol_spec: dict[str, Any],
     ) -> str:
-        """在事务锁 pg_advisory_xact_lock(9041003) 内二次校验并发敞口并原子落库。"""
+        """在事务锁 pg_advisory_xact_lock(9041003) 内二次校验活跃敞口并单步原子以 status='sent' 落库。"""
         intent_id = _safe_identifier(intent["intent_id"], "intent_id")
         strategy_id = _safe_identifier(intent["strategy_id"], "strategy_id")
         symbol = _safe_symbol(intent["symbol"])
         action = _safe_identifier(intent["action"], "action")
         timeframe = _safe_identifier(intent["timeframe"], "timeframe")
         trace_id = _safe_identifier(intent["trace_id"], "trace_id")
+        magic = int(intent["magic"])
         payload_expr = _hex_jsonb_expr(intent)
         l2_expr = _hex_jsonb_expr(l2_meta)
         bar_ts = int(intent["bar_time"])
@@ -1037,77 +1148,85 @@ FROM (
         if reduce_only:
             cap_check_sql = "TRUE"
         else:
-            # 锁内重算在途/已成交敞口，物理杜绝多策略并发穿透 2.5% 总上限与 1.0% 同向宏观共振上限
-            cap_check_sql = f"""(
-  (
-    SELECT COALESCE(SUM(COALESCE((ei.l2_check->>'candidate_risk_pct')::float8, 0.5)), 0)
+            # 仅统计真实活跃敞口（最新 filled/partial 为开/加/反手且 target_lots>0 + 在途 pending/sent），
+            # 仅排除即将被本条新目标总敞口替换的同 (strategy_id, magic, symbol)，保留同策略跨品种敞口。
+            active_cte = f"""(
+  WITH latest_filled AS (
+    SELECT DISTINCT ON (ei.strategy_id, ei.magic, ei.symbol)
+      ei.strategy_id, ei.magic, ei.symbol, ei.action,
+      ei.target_direction, ei.target_lots, ei.l2_check
     FROM exec_intent ei
-    WHERE ei.status IN ('pending', 'sent', 'filled', 'partial')
-      AND ei.action IN ('open', 'add', 'reverse')
-      AND ei.strategy_id <> '{strategy_id}'
-  ) + {cand_risk} <= {TOTAL_OPEN_RISK_CAP_PCT + 1e-9}
-  AND (
-    SELECT COALESCE(SUM(COALESCE((ei.l2_check->>'candidate_risk_pct')::float8, 0.5)), 0)
+    WHERE ei.status IN ('filled', 'partial')
+    ORDER BY ei.strategy_id, ei.magic, ei.symbol, ei.bar_time DESC, ei.updated_at DESC
+  ),
+  active_open AS (
+    SELECT strategy_id, magic, symbol, target_direction, target_lots, l2_check
+    FROM latest_filled
+    WHERE COALESCE(target_lots, 0) > 0
+      AND action IN ('open', 'add', 'reverse')
+      AND CASE WHEN target_direction ~ '^-?[0-9]+$' THEN target_direction::int ELSE 0 END <> 0
+    UNION ALL
+    SELECT ei.strategy_id, ei.magic, ei.symbol, ei.target_direction, ei.target_lots, ei.l2_check
     FROM exec_intent ei
-    JOIN symbol_registry sr ON sr.symbol = ei.symbol
-    WHERE ei.status IN ('pending', 'sent', 'filled', 'partial')
+    WHERE ei.status IN ('pending', 'sent')
       AND ei.action IN ('open', 'add', 'reverse')
-      AND ei.strategy_id <> '{strategy_id}'
-      AND CASE WHEN ei.target_direction ~ '^-?[0-9]+$' THEN ei.target_direction::int ELSE 0 END = {target_dir}
-      AND (
-        EXISTS (
+      AND COALESCE(ei.target_lots, 0) > 0
+      AND ei.intent_id <> '{intent_id}'
+  ),
+  other_open AS (
+    SELECT * FROM active_open
+    WHERE NOT (strategy_id = '{strategy_id}' AND magic = {magic} AND symbol = '{symbol}')
+  )
+  SELECT
+    (SELECT COALESCE(SUM(COALESCE((l2_check->>'candidate_risk_pct')::float8, 0.5)), 0) FROM other_open) + {cand_risk} <= {TOTAL_OPEN_RISK_CAP_PCT + 1e-9}
+    AND (
+      SELECT COALESCE(SUM(COALESCE((oo.l2_check->>'candidate_risk_pct')::float8, 0.5)), 0)
+      FROM other_open oo
+      JOIN symbol_registry sr ON sr.symbol = oo.symbol
+      WHERE CASE WHEN oo.target_direction ~ '^-?[0-9]+$' THEN oo.target_direction::int ELSE 0 END = {target_dir}
+        AND EXISTS (
           SELECT 1
           FROM jsonb_array_elements_text({cand_tags_expr}) ct(tag)
           WHERE (
-            (ct.tag = ANY(COALESCE(sr.blackout_tags, ARRAY[]::text[])) AND NOT (ct.tag = ANY(ARRAY(SELECT jsonb_array_elements_text({ignored_expr})))))
+            (ct.tag = ANY(COALESCE(sr.blackout_tags, ARRAY[]::text[]))
+              AND NOT (ct.tag = ANY(ARRAY(SELECT jsonb_array_elements_text({ignored_expr})))))
             OR ct.tag = ('ASSET:' || upper(COALESCE(sr.asset_class, '')))
           )
         )
-      )
-  ) + {cand_risk} <= {SAME_DIR_MACRO_RISK_CAP_PCT + 1e-9}
+    ) + {cand_risk} <= {SAME_DIR_MACRO_RISK_CAP_PCT + 1e-9}
 )"""
+            cap_check_sql = active_cte
 
         sql = f"""
 BEGIN;
-SELECT pg_advisory_xact_lock({ADVISORY_LOCK_KEY});
-WITH inserted AS (
-  INSERT INTO exec_intent (
-    intent_id, strategy_id, magic, symbol, timeframe, bar_time,
-    action, target_direction, target_lots, sl_points, tp_points,
-    expected_price, valid_until, trace_id, payload, status, l2_check, updated_at
-  )
-  SELECT
-    '{intent_id}', '{strategy_id}', {int(intent['magic'])}, '{symbol}', '{timeframe}',
-    to_timestamp({bar_ts}), '{action}', '{target_dir}', {float(intent['target_lots'])},
-    {float(intent['sl_points'])}, {float(intent['tp_points'])}, {float(intent['expected_price'])},
-    to_timestamp({valid_until}), '{trace_id}', {payload_expr}, 'pending', {l2_expr}, now()
-  WHERE {cap_check_sql}
-  ON CONFLICT (intent_id) DO UPDATE SET
-    status = CASE WHEN exec_intent.status IN ('pending','sent') THEN 'sent' ELSE exec_intent.status END,
-    l2_check = EXCLUDED.l2_check,
-    updated_at = now()
-  RETURNING status
-),
-promoted AS (
-  UPDATE exec_intent SET status = 'sent', updated_at = now()
-  WHERE intent_id = '{intent_id}' AND status = 'pending'
-  RETURNING status
+DO $$ BEGIN PERFORM pg_advisory_xact_lock({ADVISORY_LOCK_KEY}); END $$;
+INSERT INTO exec_intent (
+  intent_id, strategy_id, magic, symbol, timeframe, bar_time,
+  action, target_direction, target_lots, sl_points, tp_points,
+  expected_price, valid_until, trace_id, payload, status, l2_check, updated_at
 )
-SELECT COALESCE(
-  (SELECT status FROM promoted LIMIT 1),
-  (SELECT status FROM inserted LIMIT 1),
-  (SELECT status FROM exec_intent WHERE intent_id = '{intent_id}' LIMIT 1),
-  'BLOCKED_CONCURRENT_CAP'
-);
+SELECT
+  '{intent_id}', '{strategy_id}', {magic}, '{symbol}', '{timeframe}',
+  to_timestamp({bar_ts}), '{action}', '{target_dir}', {float(intent['target_lots'])},
+  {float(intent['sl_points'])}, {float(intent['tp_points'])}, {float(intent['expected_price'])},
+  to_timestamp({valid_until}), '{trace_id}', {payload_expr}, 'sent', {l2_expr}, now()
+WHERE {cap_check_sql}
+ON CONFLICT (intent_id) DO UPDATE SET
+  status = CASE WHEN exec_intent.status IN ('pending','sent') THEN 'sent' ELSE exec_intent.status END,
+  l2_check = EXCLUDED.l2_check,
+  updated_at = now();
+SELECT CASE
+  WHEN NOT EXISTS (SELECT 1 FROM exec_intent WHERE intent_id = '{intent_id}')
+    THEN 'BLOCKED_CONCURRENT_CAP'
+  WHEN (SELECT status FROM exec_intent WHERE intent_id = '{intent_id}')
+       IN ('filled','partial','rejected','expired','reconcile_mismatch','emergency_closed')
+    THEN 'TERMINAL:' || (SELECT status FROM exec_intent WHERE intent_id = '{intent_id}')
+  ELSE 'ACQUIRED'
+END;
 COMMIT;
 """
         raw = self._pg_query(sql, None)
-        last_line = (raw or "").splitlines()[-1].strip() if raw else ""
-        if last_line == "BLOCKED_CONCURRENT_CAP":
-            return "BLOCKED_CONCURRENT_CAP"
-        if last_line in ("filled", "partial", "rejected", "expired", "reconcile_mismatch", "emergency_closed"):
-            return f"TERMINAL:{last_line}"
-        return "DISPATCH"
+        return _parse_persist_gate(raw)
 
     def _apply_l2_freeze_actions(
         self,
@@ -1195,11 +1314,12 @@ COMMIT;
         if not strategy or not spec:
             return {"ok": False, "reason": "STRATEGY_OR_SYMBOL_NOT_FOUND", "reasons": ["STRATEGY_OR_SYMBOL_NOT_FOUND"]}
 
-        # 前置准入门禁检查（不满足 G5/HITL/可交易品种则立即零发单拦截）
+        # 前置准入门禁检查（HITL 签字严格查权威只追加表 agent_decision_log）
+        hitl_signoff = self._fetch_latest_hitl_signoff(strategy_id)
         pre_reasons: list[str] = []
         if str(strategy.get("stage") or "").upper() != "G5":
             pre_reasons.append("STRATEGY_STAGE_NOT_G5")
-        if not _has_hitl_signoff(gate_artifact):
+        if not _is_valid_hitl_signoff(hitl_signoff):
             pre_reasons.append("MISSING_HITL_SIGN_OFF")
         if str(spec.get("status") or "").lower() not in ("paper_demo", "live"):
             pre_reasons.append("SYMBOL_NOT_TRADEABLE")
@@ -1302,21 +1422,6 @@ SELECT /* MARKET_BARS */ coalesce(json_agg(row_to_json(b) ORDER BY b.time ASC), 
             str(spec.get("asset_class") or "METAL"),
         )
         risk_obj = timeline[-1] if timeline else None
-        prelim_reduce_only = target_direction == 0
-        if not prelim_reduce_only and (l0_gate["regime"] == "CRISIS" or l0_gate["trading_halt_recommended"]):
-            self._record_audit(
-                trace_id=trace_id,
-                workflow_id="WF-03",
-                ref_id=strategy_id,
-                actor="l0_global_gate",
-                action="l0_halt_block",
-                strategy_id=strategy_id,
-                defense_line="OPS_EXEC",
-                veto_flag=True,
-                verdict={"l0_gate": l0_gate, "target_direction": target_direction, "current_signed": current_signed},
-            )
-            return {"ok": False, "reason": "L0_HALT_BLOCKED", "l0_source": l0_gate["source"], "l0_gate": l0_gate}
-
         spec_obj = SymbolSpec(
             symbol=str(spec["symbol"]),
             digits=int(spec["digits"]),
@@ -1336,22 +1441,51 @@ SELECT /* MARKET_BARS */ coalesce(json_agg(row_to_json(b) ORDER BY b.time ASC), 
             swap_mode=int(spec.get("swap_mode", 0) or 0),
             swap_rollover3days=int(spec.get("swap_rollover3days", 3) if spec.get("swap_rollover3days") is not None else 3),
         )
-        eff_risk_frac, halted_by_scale = _apply_l0_gate_to_risk_fraction(
-            base_risk_frac, risk_obj, "scale_and_halt_crisis"
-        )
-        if target_direction != 0 and halted_by_scale:
-            return {"ok": False, "reason": "L0_HALT_BLOCKED", "l0_source": l0_gate["source"], "l0_gate": l0_gate}
 
-        suggested_lots = 0.0 if target_direction == 0 else _calc_lots(equity, eff_risk_frac, sl_points, spec_obj)
-        action, reduce_only, target_lots = self._classify_signal_action(
+        # 先基于原始信号目标判定 action/reduce_only，确保 CRISIS 下同向纯减仓(reduce)与全平(close)均不被误挡
+        raw_lots = 0.0 if target_direction == 0 else _calc_lots(equity, base_risk_frac, sl_points, spec_obj)
+        prelim_action, prelim_reduce_only, _ = self._classify_signal_action(
             target_direction=target_direction,
             current_signed=current_signed,
-            suggested_lots=suggested_lots,
+            suggested_lots=raw_lots,
         )
-        if action == "noop":
+        if prelim_action == "noop":
             return {"ok": True, "action": "noop", "reason": "NO_DELTA", "l0_source": l0_gate["source"]}
-        if target_direction != 0 and target_lots < spec_obj.volume_min:
-            return {"ok": True, "action": "noop", "reason": "VOLUME_BELOW_MIN", "l0_source": l0_gate["source"]}
+
+        if prelim_reduce_only:
+            eff_risk_frac = 0.0
+            action = prelim_action
+            reduce_only = True
+            target_lots = 0.0 if target_direction == 0 else raw_lots
+        else:
+            if l0_gate["regime"] == "CRISIS" or l0_gate["trading_halt_recommended"]:
+                self._record_audit(
+                    trace_id=trace_id,
+                    workflow_id="WF-03",
+                    ref_id=strategy_id,
+                    actor="l0_global_gate",
+                    action="l0_halt_block",
+                    strategy_id=strategy_id,
+                    defense_line="OPS_EXEC",
+                    veto_flag=True,
+                    verdict={"l0_gate": l0_gate, "target_direction": target_direction, "current_signed": current_signed, "action": prelim_action},
+                )
+                return {"ok": False, "reason": "L0_HALT_BLOCKED", "l0_source": l0_gate["source"], "l0_gate": l0_gate}
+            eff_risk_frac, halted_by_scale = _apply_l0_gate_to_risk_fraction(
+                base_risk_frac, risk_obj, "scale_and_halt_crisis"
+            )
+            if halted_by_scale:
+                return {"ok": False, "reason": "L0_HALT_BLOCKED", "l0_source": l0_gate["source"], "l0_gate": l0_gate}
+            suggested_lots = _calc_lots(equity, eff_risk_frac, sl_points, spec_obj)
+            action, reduce_only, target_lots = self._classify_signal_action(
+                target_direction=target_direction,
+                current_signed=current_signed,
+                suggested_lots=suggested_lots,
+            )
+            if action == "noop":
+                return {"ok": True, "action": "noop", "reason": "NO_DELTA", "l0_source": l0_gate["source"]}
+            if target_direction != 0 and target_lots < spec_obj.volume_min:
+                return {"ok": True, "action": "noop", "reason": "VOLUME_BELOW_MIN", "l0_source": l0_gate["source"]}
 
         portfolio_state = self._query_json(
             "SELECT /* RISK_STATE */ row_to_json(t)::text FROM portfolio_risk_state t WHERE scope_key = :'scope_key';",
@@ -1364,18 +1498,37 @@ SELECT /* MARKET_BARS */ coalesce(json_agg(row_to_json(b) ORDER BY b.time ASC), 
         open_exposures = self._query_json(
             """
 SELECT /* OPEN_EXPOSURES */ coalesce(json_agg(row_to_json(e)), '[]'::json)::text FROM (
-  SELECT ei.strategy_id, ei.symbol,
-         CASE WHEN ei.target_direction ~ '^-?[0-9]+$' THEN ei.target_direction::int ELSE 0 END AS direction,
-         COALESCE((ei.l2_check->>'candidate_risk_pct')::float8, 0.5) AS risk_pct,
+  WITH latest_filled AS (
+    SELECT DISTINCT ON (ei.strategy_id, ei.magic, ei.symbol)
+      ei.strategy_id, ei.magic, ei.symbol, ei.action,
+      ei.target_direction, ei.target_lots, ei.l2_check
+    FROM exec_intent ei
+    WHERE ei.status IN ('filled', 'partial')
+    ORDER BY ei.strategy_id, ei.magic, ei.symbol, ei.bar_time DESC, ei.updated_at DESC
+  ),
+  active_open AS (
+    SELECT strategy_id, magic, symbol, target_direction, target_lots, l2_check
+    FROM latest_filled
+    WHERE COALESCE(target_lots, 0) > 0
+      AND action IN ('open', 'add', 'reverse')
+      AND CASE WHEN target_direction ~ '^-?[0-9]+$' THEN target_direction::int ELSE 0 END <> 0
+    UNION ALL
+    SELECT ei.strategy_id, ei.magic, ei.symbol, ei.target_direction, ei.target_lots, ei.l2_check
+    FROM exec_intent ei
+    WHERE ei.status IN ('pending', 'sent')
+      AND ei.action IN ('open', 'add', 'reverse')
+      AND COALESCE(ei.target_lots, 0) > 0
+  )
+  SELECT ao.strategy_id, ao.magic, ao.symbol,
+         CASE WHEN ao.target_direction ~ '^-?[0-9]+$' THEN ao.target_direction::int ELSE 0 END AS direction,
+         COALESCE((ao.l2_check->>'candidate_risk_pct')::float8, 0.5) AS risk_pct,
          sr.asset_class, sr.blackout_tags
-  FROM exec_intent ei
-  JOIN symbol_registry sr ON sr.symbol = ei.symbol
-  WHERE ei.status IN ('pending', 'sent', 'filled', 'partial')
-    AND ei.action IN ('open', 'add', 'reverse')
-    AND ei.strategy_id <> :'sid'
+  FROM active_open ao
+  JOIN symbol_registry sr ON sr.symbol = ao.symbol
+  WHERE NOT (ao.strategy_id = :'sid' AND ao.magic = :'magic'::int AND ao.symbol = :'sym')
 ) e;
 """,
-            {"sid": strategy_id},
+            {"sid": strategy_id, "magic": str(magic), "sym": symbol},
             default=[],
         )
         bt_max_dd = ga_payload.get("backtest_max_dd_pct")
@@ -1396,6 +1549,7 @@ SELECT /* OPEN_EXPOSURES */ coalesce(json_agg(row_to_json(e)), '[]'::json)::text
             open_exposures=open_exposures,
             backtest_max_dd_pct=float(bt_max_dd) if bt_max_dd is not None else None,
             equity=equity,
+            hitl_signoff=hitl_signoff,
         )
         l2_meta["candidate_risk_pct"] = candidate_risk_pct
         l2_meta["l0_source"] = l0_gate["source"]
@@ -1472,7 +1626,48 @@ SELECT /* OPEN_EXPOSURES */ coalesce(json_agg(row_to_json(e)), '[]'::json)::text
             }
 
         body = json.dumps(intent, ensure_ascii=False, allow_nan=False).encode("utf-8")
-        http_status, hk_resp = self._hk_request("POST", "/exec/intent", body)
+        try:
+            http_status, hk_resp = self._hk_request("POST", "/exec/intent", body)
+        except Exception as exc:  # noqa: BLE001
+            # 保持 exec_intent.status='sent' 留待 reconcile 查 /exec/intent/{id} 收敛终态，绝不裸抛 500
+            err_detail = {"error": f"HK_DISPATCH_ERROR:{type(exc).__name__}", "message": str(exc)[:256]}
+            self._pg_query(
+                f"""
+UPDATE exec_intent
+SET broker_ret = {_hex_jsonb_expr(err_detail)},
+    updated_at = now()
+WHERE intent_id = '{intent_id}';
+""",
+                None,
+            )
+            self._record_audit(
+                trace_id=trace_id,
+                workflow_id="WF-03",
+                ref_id=intent_id,
+                actor="nuc_execution_engine",
+                action="hk_dispatch_exception",
+                strategy_id=strategy_id,
+                defense_line="OPS_EXEC",
+                veto_flag=True,
+                input_snapshot={"intent": intent},
+                verdict=err_detail,
+            )
+            self._alert(
+                "HK 发单通信异常（意图保持 sent 待对账收敛）",
+                f"intent_id={intent_id}, strategy={strategy_id}, err={type(exc).__name__}: {exc}",
+            )
+            return {
+                "ok": False,
+                "http_status": 502,
+                "intent_id": intent_id,
+                "action": action,
+                "status": "sent",
+                "reason": "HK_DISPATCH_ERROR",
+                "error": str(exc)[:256],
+                "l0_source": l0_gate["source"],
+                "l2_meta": l2_meta,
+            }
+
         raw_hk_status = str(hk_resp.get("status") or ("REJECTED" if http_status >= 400 else "SENT"))
         pg_status, needs_p0 = normalize_hk_status(raw_hk_status)
 
@@ -1533,7 +1728,9 @@ WHERE intent_id = '{intent_id}';
         intent_rows = self._query_json(
             """
 SELECT /* INTENT_PRICES */ coalesce(json_agg(row_to_json(t)), '[]'::json)::text FROM (
-  SELECT intent_id, strategy_id, expected_price::float8 AS expected_price
+  SELECT intent_id, strategy_id, expected_price::float8 AS expected_price,
+         broker_ret->>'order_ticket' AS order_ticket,
+         broker_ret->>'deal_ticket' AS deal_ticket
   FROM exec_intent
   WHERE expected_price IS NOT NULL
 ) t;
@@ -1541,6 +1738,15 @@ SELECT /* INTENT_PRICES */ coalesce(json_agg(row_to_json(t)), '[]'::json)::text 
             default=[],
         )
         price_by_intent = {str(r["intent_id"]): r for r in intent_rows if isinstance(r, dict)}
+        price_by_order: dict[str, dict[str, Any]] = {}
+        price_by_deal: dict[str, dict[str, Any]] = {}
+        for r in intent_rows:
+            if not isinstance(r, dict):
+                continue
+            if r.get("order_ticket") not in (None, "", 0, "0"):
+                price_by_order[str(r["order_ticket"])] = r
+            if r.get("deal_ticket") not in (None, "", 0, "0"):
+                price_by_deal[str(r["deal_ticket"])] = r
         sym_rows = self._query_json(
             "SELECT /* ALL_SYMBOL_POINTS */ coalesce(json_agg(row_to_json(t)), '[]'::json)::text FROM (SELECT symbol, point::float8 FROM symbol_registry) t;",
             default=[],
@@ -1558,6 +1764,7 @@ SELECT /* INTENT_PRICES */ coalesce(json_agg(row_to_json(t)), '[]'::json)::text 
 
         for d in deals:
             deal_ticket = int(d["ticket"])
+            order_ticket = int(d.get("order", 0) or 0)
             magic = int(d.get("magic", 0) or 0)
             symbol = str(d.get("symbol") or "")
             side = "BUY" if int(d.get("type", 0) or 0) == 0 else "SELL"
@@ -1568,7 +1775,13 @@ SELECT /* INTENT_PRICES */ coalesce(json_agg(row_to_json(t)), '[]'::json)::text 
             if not intent_id:
                 m = DEAL_INTENT_COMMENT_RE.search(comment)
                 intent_id = m.group(1) if m else ""
-            matched = price_by_intent.get(intent_id)
+            matched = price_by_intent.get(intent_id) if intent_id else None
+            if matched is None and order_ticket > 0:
+                matched = price_by_order.get(str(order_ticket))
+            if matched is None and deal_ticket > 0:
+                matched = price_by_deal.get(str(deal_ticket))
+            if matched is not None and not intent_id:
+                intent_id = str(matched["intent_id"])
             expected_price = float(matched["expected_price"]) if matched and matched.get("expected_price") is not None else None
             strategy_id = str(matched["strategy_id"]) if matched else strat_by_magic.get(magic)
             slippage_pts = _calc_arrival_slippage_points(side, exec_price, expected_price, point_by_symbol.get(symbol, 0.0))
@@ -1619,7 +1832,7 @@ SELECT /* DANGLING_INTENTS */ coalesce(json_agg(row_to_json(t)), '[]'::json)::te
   SELECT intent_id, strategy_id, magic, symbol,
          EXTRACT(EPOCH FROM created_at)::bigint AS created_ts
   FROM exec_intent
-  WHERE status = 'sent'
+  WHERE status IN ('pending', 'sent')
     AND created_at < now() - INTERVAL '120 seconds'
 ) t;
 """,
@@ -1680,10 +1893,10 @@ SELECT /* EXPECTED_POSITIONS */ coalesce(json_agg(row_to_json(t)), '[]'::json)::
   FROM (
     SELECT DISTINCT ON (magic, symbol)
       strategy_id, magic, symbol,
-      (target_direction::numeric * target_lots) AS expected_signed_lots
+      (CASE WHEN target_direction ~ '^-?[0-9]+$' THEN target_direction::numeric ELSE 0 END * target_lots) AS expected_signed_lots
     FROM exec_intent
     WHERE status IN ('filled', 'partial')
-    ORDER BY magic, symbol, updated_at DESC
+    ORDER BY magic, symbol, bar_time DESC, updated_at DESC
   ) latest
 ) t;
 """,
@@ -1914,7 +2127,7 @@ SELECT /* EXPECTED_POSITIONS */ coalesce(json_agg(row_to_json(t)), '[]'::json)::
 def _default_snapshot_fetcher() -> dict[str, Any]:
     """优先调用 NUC 只读中继 :8701/heartbeat（绝不触碰 BRIDGE_HMAC_SECRET），失败回退 PG account_snapshot。"""
     relay_url = os.environ.get("NUC_RELAY_URL", "http://172.17.0.1:8701").rstrip("/")
-    relay_token = os.environ.get("RELAY_TOKEN", "").strip()
+    relay_token = (os.environ.get("RELAY_AUTH_TOKEN") or os.environ.get("RELAY_TOKEN") or "").strip()
     if relay_token:
         req = urllib.request.Request(
             f"{relay_url}/heartbeat",
@@ -1999,7 +2212,9 @@ def create_http_server(
                     self._send_json(200, service.sync_risk_context())
                     return
                 if parsed.path == "/exec/evaluate-and-dispatch":
-                    self._send_json(200, service.evaluate_and_dispatch(body))
+                    result = service.evaluate_and_dispatch(body)
+                    code = int(result.get("http_status", 200)) if result.get("reason") == "HK_DISPATCH_ERROR" else 200
+                    self._send_json(code, result)
                     return
                 if parsed.path == "/exec/reconcile":
                     self._send_json(200, service.reconcile(body.get("now_ts")))
