@@ -1179,6 +1179,129 @@ class TestHKBridgeExecEndpoints(unittest.TestCase):
             )
         self.assertIn("_handle_sync_risk_context_sync", called_fns)
 
+    def test_kill_switch_flatten_failed_tickets_returns_ok_false_and_alerts_p0(self) -> None:
+        positions = [
+            SimpleNamespace(ticket=21, magic=41001, symbol="XAUUSD-ECN", type=0, volume=0.02, sl=2640.0, tp=2660.0),
+            SimpleNamespace(ticket=22, magic=41002, symbol="NAS100.", type=1, volume=0.05, sl=21000.0, tp=20000.0),
+        ]
+
+        def fake_send(req: dict[str, object]) -> SimpleNamespace:
+            if req.get("position") == 22:
+                return SimpleNamespace(retcode=10006, order=0, deal=0, volume=0.0, price=0.0, comment="rejected")
+            return SimpleNamespace(retcode=10009, order=999, deal=888, volume=req.get("volume", 0.0), price=2650.0, comment="ok")
+
+        payload_flat = json.dumps({"scope": "all", "mode": "flatten_and_freeze", "reason": "partial_fail"}).encode("utf-8")
+        ts, sig = _sign_exec(payload_flat, method="POST", path_and_query="/exec/kill-switch")
+        with (
+            mock.patch.object(self.bridge.mt5, "orders_get", return_value=[]),
+            mock.patch.object(self.bridge.mt5, "positions_get", return_value=positions),
+            mock.patch.object(self.bridge.mt5, "order_send", side_effect=fake_send),
+            mock.patch.object(self.bridge, "send_feishu_direct_alert") as alert_mock,
+        ):
+            res = asyncio.run(
+                self.bridge.app.routes[("POST", "/exec/kill-switch")](
+                    _FakeRequest(payload_flat, method="POST", path="/exec/kill-switch"),
+                    x_exec_timestamp=ts,
+                    x_exec_signature=sig,
+                )
+            )
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["closed_tickets"], [21])
+        self.assertEqual(res["failed_tickets"], [22])
+        self.assertTrue(alert_mock.called)
+        self.assertIn("22", alert_mock.call_args[0][1])
+        self.assertIn("失败", alert_mock.call_args[0][0])
+
+    def test_l3_close_failed_alerts_and_sets_ctx_even_if_lock_magic_raises(self) -> None:
+        intent = _base_intent(intent_id="l3_sqlite_err_01", magic=42010, valid_until=self.safe_ts + 120)
+
+        def fake_send(req: dict[str, object]) -> SimpleNamespace:
+            if req.get("action") == self.bridge.mt5.TRADE_ACTION_SLTP:
+                return SimpleNamespace(retcode=10006, order=0, deal=0, volume=0.0, price=0.0, comment="sltp fail")
+            if req.get("position") == 99222:
+                return SimpleNamespace(retcode=10006, order=0, deal=0, volume=0.0, price=0.0, comment="close fail")
+            return SimpleNamespace(retcode=10009, order=77002, deal=88002, volume=0.02, price=2650.20, comment="opened")
+
+        def fake_positions(**kw: object) -> list[SimpleNamespace]:
+            if kw.get("ticket") == 99222:
+                return [SimpleNamespace(ticket=99222, symbol="XAUUSD-ECN", magic=42010, type=0, volume=0.02, sl=0.0, tp=0.0)]
+            return []
+
+        with (
+            mock.patch.object(self.bridge.time, "time", return_value=float(self.safe_ts)),
+            mock.patch.object(self.bridge.mt5, "order_send", side_effect=fake_send),
+            mock.patch.object(self.bridge.mt5, "history_deals_get", return_value=[SimpleNamespace(position_id=99222)]),
+            mock.patch.object(self.bridge.mt5, "positions_get", side_effect=fake_positions),
+            mock.patch.object(self.bridge.exec_ledger, "lock_magic", side_effect=RuntimeError("sqlite disk I/O error")),
+            mock.patch.object(self.bridge, "send_feishu_direct_alert") as alert_mock,
+        ):
+            res = self._run_intent(intent)
+
+        self.assertEqual(res["status"], "EMERGENCY_CLOSE_FAILED")
+        self.assertTrue(alert_mock.called)
+        self.assertIn("裸奔", alert_mock.call_args[0][0])
+
+    def test_verify_exec_access_and_deleveraging_fail_closed_on_none_account_fields(self) -> None:
+        bad_accounts = [
+            SimpleNamespace(login=None, trade_mode=0, balance=10000.0, equity=10000.0, margin=500.0, margin_level=100.0),
+            SimpleNamespace(login=1404139, trade_mode=None, balance=10000.0, equity=10000.0, margin=500.0, margin_level=100.0),
+            SimpleNamespace(login=True, trade_mode=0, balance=10000.0, equity=10000.0, margin=500.0, margin_level=100.0),
+        ]
+        for bad_acc in bad_accounts:
+            ts, sig = _sign_exec(b"", method="GET", path_and_query="/exec/deals?from_ts=0&to_ts=1")
+            with (
+                mock.patch.object(self.bridge.mt5, "account_info", return_value=bad_acc),
+                mock.patch.object(self.bridge, "send_feishu_direct_alert") as alert_mock,
+            ):
+                with self.assertRaises(Exception) as ctx:
+                    self.bridge.app.routes[("GET", "/exec/deals")](
+                        request=_FakeRequest(b"", method="GET", path="/exec/deals", query="from_ts=0&to_ts=1"),
+                        from_ts=0,
+                        to_ts=1,
+                        x_exec_timestamp=ts,
+                        x_exec_signature=sig,
+                    )
+                self.assertEqual(ctx.exception.status_code, 403)
+                self.assertTrue(alert_mock.called)
+
+                delev_res = self.bridge.check_and_run_margin_deleveraging()
+                self.assertFalse(delev_res["triggered"])
+                self.assertEqual(delev_res["reason"], "demo_lock_mismatch")
+
+    def test_open_order_comment_propagates_intent_id_matching_reconcile_regex(self) -> None:
+        import re
+
+        deal_intent_re = re.compile(r"int(?:ent)?:([A-Za-z0-9_-]{6,64})")
+        long_id = "abcdef1234567890abcdef12999999"
+        intent = _base_intent(intent_id=long_id, magic=41001, valid_until=self.safe_ts + 120)
+        sent_reqs: list[dict[str, object]] = []
+
+        def fake_send(req: dict[str, object]) -> SimpleNamespace:
+            sent_reqs.append(req)
+            return SimpleNamespace(retcode=10009, order=55555, deal=55556, volume=0.02, price=2650.2, comment="ok")
+
+        def fake_positions(**kw: object) -> list[SimpleNamespace]:
+            if kw.get("ticket") == 55555:
+                return [SimpleNamespace(ticket=55555, symbol="XAUUSD-ECN", magic=41001, type=0, volume=0.02, sl=2640.0, tp=2660.0)]
+            return []
+
+        with (
+            mock.patch.object(self.bridge.time, "time", return_value=float(self.safe_ts)),
+            mock.patch.object(self.bridge.mt5, "order_send", side_effect=fake_send),
+            mock.patch.object(self.bridge.mt5, "positions_get", side_effect=fake_positions),
+        ):
+            res = self._run_intent(intent)
+
+        self.assertEqual(res["status"], "FILLED")
+        self.assertEqual(len(sent_reqs), 1)
+        comment = str(sent_reqs[0]["comment"])
+        self.assertEqual(comment, f"int:{long_id[:24]}")
+        self.assertLessEqual(len(comment), 31)
+        matched = deal_intent_re.search(comment)
+        self.assertIsNotNone(matched)
+        assert matched is not None
+        self.assertEqual(matched.group(1), long_id[:24])
+
 
 if __name__ == "__main__":
     unittest.main()

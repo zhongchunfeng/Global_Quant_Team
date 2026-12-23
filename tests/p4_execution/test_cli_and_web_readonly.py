@@ -382,6 +382,21 @@ class TestKillSwitchCli(unittest.TestCase):
         self.assertNotIn("tok_super_secret_p4_cli_987", err)
         self.assertIn("[REDACTED]", err)
 
+    def test_flatten_with_failed_tickets_even_on_http_200_exits_nonzero(self) -> None:
+        for payload in (
+            {"ok": True, "failed_tickets": [21, 22]},
+            {"ok": True, "hk_resp": {"failed_tickets": [33]}},
+        ):
+            def _opener(_req: Any, timeout: float = 0, body: dict[str, Any] = payload) -> _FakeHTTPResponse:
+                return _FakeHTTPResponse(body, status=200)
+
+            code, _out, err = self._run(
+                ["flatten", "--confirm-flatten", "--reason", "drill", "--operator", "cio_alice"],
+                opener=_opener,
+            )
+            self.assertEqual(code, 1)
+            self.assertIn("failed_tickets", err)
+
 
 class TestWebConsoleExecutionReadonly(unittest.TestCase):
     def setUp(self) -> None:

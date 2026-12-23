@@ -785,6 +785,26 @@ def build_exec_signing_payload(timestamp: str, method: str, path_and_query: str,
     return f"{timestamp}.{method.upper()}.{path_and_query}.".encode("utf-8") + body
 
 
+def _parse_strict_int(value: Any) -> int | None:
+    """严格整数解析：拒绝 None、bool、浮点及非法字符串，避免 Fail-Open 或 TypeError 500。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if text and (text.isdigit() or (text[0] in ("+", "-") and text[1:].isdigit())):
+            return int(text)
+    return None
+
+
+def _send_alert_safe(title: str, body: str) -> None:
+    try:
+        send_feishu_direct_alert(title, body)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("发送飞书告警异常 title=%s err=%s", title, exc)
+
+
 def verify_exec_access(
     request: Request, body: bytes, x_exec_timestamp: str | None, x_exec_signature: str | None
 ) -> Any:
@@ -822,18 +842,18 @@ def verify_exec_access(
     if acc is None:
         raise HTTPException(status_code=503, detail=f"MT5 账户不可读: {mt5.last_error()}")
 
-    acc_login = int(getattr(acc, "login", -1))
-    acc_mode = int(getattr(acc, "trade_mode", -1))
-    if acc_login != int(EXEC_ALLOWED_LOGIN):
-        send_feishu_direct_alert(
+    acc_login = _parse_strict_int(getattr(acc, "login", None))
+    acc_mode = _parse_strict_int(getattr(acc, "trade_mode", None))
+    if acc_login is None or acc_login != int(EXEC_ALLOWED_LOGIN):
+        _send_alert_safe(
             "执行桥账号越界拦截 (P0)",
-            f"检测到 MT5 登录账号 login={acc_login} 与锁定账号 {EXEC_ALLOWED_LOGIN} 不符，已硬拒单！",
+            f"检测到 MT5 登录账号 login={acc_login!r} 与锁定账号 {EXEC_ALLOWED_LOGIN} 不符，已硬拒单！",
         )
         raise HTTPException(status_code=403, detail=f"账号越界拦截: login={acc_login}")
-    if acc_mode != _demo_trade_mode():
-        send_feishu_direct_alert(
+    if acc_mode is None or acc_mode != _demo_trade_mode():
+        _send_alert_safe(
             "执行桥实盘模式拦截 (P0)",
-            f"检测到非 Demo 模式 trade_mode={acc_mode} (login={acc_login})，已硬拒单！",
+            f"检测到非 Demo 模式 trade_mode={acc_mode!r} (login={acc_login})，已硬拒单！",
         )
         raise HTTPException(status_code=403, detail=f"非 Demo 账号硬拒单: trade_mode={acc_mode}")
     return acc
@@ -933,21 +953,28 @@ def _enforce_l3_sl_guard(
     close_res = _send_close_position(target_pos, volume, deviation, "l3_sl_guard_close")
     close_ret = int(getattr(close_res, "retcode", -1)) if close_res is not None else -1
     done_code = int(getattr(mt5, "TRADE_RETCODE_DONE", 10009))
-    exec_ledger.lock_magic(magic, "L3_SL_GUARD_EMERGENCY_CLOSE")
     if close_ret == done_code:
-        send_feishu_direct_alert(
+        _send_alert_safe(
             "L3 止损补挂失败 -> 市价强平 (P0)",
             f"ticket={position_ticket}, symbol={symbol}, magic={magic}, sl_attempts={attempts}, close_retcode={close_ret}，已锁定该 magic。",
         )
+        try:
+            exec_ledger.lock_magic(magic, "L3_SL_GUARD_EMERGENCY_CLOSE")
+        except Exception as exc:  # noqa: BLE001
+            logger.error("L3 强平后锁定 magic 失败（SQLite 异常）magic=%s err=%s", magic, exc)
         return False, "EMERGENCY_CLOSED", {"sl_attempts": attempts, "emergency_close_retcode": close_ret}
 
-    # 强平也未完整成交：严禁谎报 EMERGENCY_CLOSED，必须落盘 EMERGENCY_CLOSE_FAILED 并升级告警。
+    # 强平也未完整成交：先置位错误状态并发 P0 告警，再尝试 SQLite 锁 magic，防磁盘 I/O 异常吞没告警。
     if state_ctx is not None:
         state_ctx["sl_close_failed"] = True
-    send_feishu_direct_alert(
+    _send_alert_safe(
         "L3 止损强平失败 -> 存在裸奔持仓 (P0 最高紧急)",
         f"ticket={position_ticket}, symbol={symbol}, magic={magic}, sl_attempts={attempts}, close_retcode={close_ret}，请立即登录 MT5 人工处置！",
     )
+    try:
+        exec_ledger.lock_magic(magic, "L3_SL_GUARD_EMERGENCY_CLOSE")
+    except Exception as exc:  # noqa: BLE001
+        logger.error("L3 强平失败后锁定 magic 失败（SQLite 异常）magic=%s err=%s", magic, exc)
     return False, "EMERGENCY_CLOSE_FAILED", {"sl_attempts": attempts, "emergency_close_retcode": close_ret}
 
 
@@ -1013,12 +1040,15 @@ def _open_new_exposure(
     sym_info: Any,
     tick: Any,
     state_ctx: dict[str, Any] | None = None,
+    intent_id: str = "",
 ) -> tuple[str, dict[str, Any]]:
     digits = int(getattr(sym_info, "digits", 2) or 2)
     point = float(getattr(sym_info, "point", 0.0) or 0.0)
     price = float(tick.ask if direction > 0 else tick.bid)
     sl_price, tp_price = _calc_sl_tp_prices(direction, price, sl_points, tp_points, point, digits)
     order_type = int(getattr(mt5, "ORDER_TYPE_BUY", 0)) if direction > 0 else int(getattr(mt5, "ORDER_TYPE_SELL", 1))
+    clean_intent = str(intent_id or "").strip()
+    order_comment = f"int:{clean_intent[:24]}" if clean_intent else "p4_intent"
     req = {
         "action": int(getattr(mt5, "TRADE_ACTION_DEAL", 1)),
         "symbol": symbol,
@@ -1029,7 +1059,7 @@ def _open_new_exposure(
         "tp": tp_price,
         "deviation": int(deviation),
         "magic": int(magic),
-        "comment": "p4_intent",
+        "comment": order_comment,
         "type_time": int(getattr(mt5, "ORDER_TIME_GTC", 0)),
         "type_filling": _resolve_filling_mode(sym_info),
     }
@@ -1093,7 +1123,13 @@ def check_and_run_margin_deleveraging() -> dict[str, Any]:
     acc = mt5.account_info()
     if acc is None:
         return {"triggered": False, "reason": "account_unavailable"}
-    if int(getattr(acc, "login", -1)) != int(EXEC_ALLOWED_LOGIN) or int(getattr(acc, "trade_mode", -1)) != _demo_trade_mode():
+    acc_login = _parse_strict_int(getattr(acc, "login", None))
+    acc_mode = _parse_strict_int(getattr(acc, "trade_mode", None))
+    if acc_login is None or acc_login != int(EXEC_ALLOWED_LOGIN) or acc_mode is None or acc_mode != _demo_trade_mode():
+        _send_alert_safe(
+            "强减巡检账号锁不匹配拦截 (P0)",
+            f"检测到 login={acc_login!r}, trade_mode={acc_mode!r} 与 Demo 锁 ({EXEC_ALLOWED_LOGIN}/{_demo_trade_mode()}) 不符，已跳过强减！",
+        )
         return {"triggered": False, "reason": "demo_lock_mismatch"}
 
     margin = float(getattr(acc, "margin", 0.0) or 0.0)
@@ -1273,6 +1309,7 @@ def _execute_acquired_intent(
         positions, current_signed, target_signed, target_dir, target_lots, delta,
         symbol, magic, sl_points, tp_points, deviation, step, vmin, sym_info, tick,
         state_ctx=state_ctx,
+        intent_id=intent_id,
     )
     final_res = {
         "intent_id": intent_id,
@@ -1303,6 +1340,7 @@ def _dispatch_target_delta(
     sym_info: Any,
     tick: Any,
     state_ctx: dict[str, Any] | None = None,
+    intent_id: str = "",
 ) -> tuple[str, dict[str, Any]]:
     # 1) 纯减仓 / 全平
     if abs(target_signed) <= 1e-9 or (current_signed * target_signed > 0 and abs(target_signed) < abs(current_signed)):
@@ -1325,7 +1363,8 @@ def _dispatch_target_delta(
         if fresh_tick is None:
             return "PARTIAL", {"closed_tickets": closed, "stage": "reverse_open_skipped", "error": "FRESH_TICK_UNAVAILABLE_AFTER_CLOSE"}
         status, open_info = _open_new_exposure(
-            symbol, magic, target_dir, open_vol, sl_points, tp_points, deviation, sym_info, fresh_tick, state_ctx=state_ctx
+            symbol, magic, target_dir, open_vol, sl_points, tp_points, deviation, sym_info, fresh_tick,
+            state_ctx=state_ctx, intent_id=intent_id,
         )
         open_info["closed_tickets"] = closed
         if status == "REJECTED":
@@ -1340,7 +1379,8 @@ def _dispatch_target_delta(
     if open_vol <= 0:
         return "REJECTED", {"error": "VOLUME_BELOW_MIN"}
     return _open_new_exposure(
-        symbol, magic, open_dir, open_vol, sl_points, tp_points, deviation, sym_info, tick, state_ctx=state_ctx
+        symbol, magic, open_dir, open_vol, sl_points, tp_points, deviation, sym_info, tick,
+        state_ctx=state_ctx, intent_id=intent_id,
     )
 
 
@@ -1420,12 +1460,18 @@ def _handle_kill_switch_sync(
             else:
                 failed_tickets.append(int(pos.ticket))
 
-    send_feishu_direct_alert(
-        f"Kill Switch 触发 ({scope}/{mode})",
+    flatten_failed = mode == "flatten_and_freeze" and bool(failed_tickets)
+    alert_title = (
+        f"Kill Switch 强平存在失败票据 (P0 {scope}/{mode})"
+        if flatten_failed
+        else f"Kill Switch 触发 ({scope}/{mode})"
+    )
+    _send_alert_safe(
+        alert_title,
         f"reason={reason}, cancelled_orders={cancelled}, closed={closed_tickets}, failed={failed_tickets}",
     )
     return {
-        "ok": True,
+        "ok": not flatten_failed,
         "scope": scope,
         "mode": mode,
         "bridge_state": bridge_state.state,

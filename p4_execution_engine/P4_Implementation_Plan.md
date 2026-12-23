@@ -24,7 +24,7 @@
 
 **P4 采用读写物理分权架构**：
 - **只读面不变**：`:8701`（`quant-bridge-relay.service`）继续只放行只读与重连白名单，绝不触碰任何交易指令；
-- **执行写面独立**：新增 NUC 宿主机受控服务 **`quant-execution-engine.service`（`172.17.0.1:8704`，避让已由 Global FRM V2 实机占用的 `:8703`）**，独占 `EXEC_AUTH_TOKEN`（内网调用鉴权）与独立 HK 写签名密钥 `BRIDGE_EXEC_HMAC_SECRET`；
+- **执行写面独立**：新增 NUC 宿主机受控服务 **`quant-exec.service`（`172.17.0.1:8704`，避让已由 Global FRM V2 实机占用的 `:8703`）**，独占 `EXEC_AUTH_TOKEN`（内网调用鉴权）与独立 HK 写签名密钥 `BRIDGE_EXEC_HMAC_SECRET`；
 - **L0 全球风险前置联防**：`:8704` 在计算目标手数前强制读取 P3.6 Global FRM (`172.17.0.1:8703/api/v1/quant-team/risk-gate`，超时降级读 PG16 `global_risk_regime_history` 最新行），按对应资产桶乘数缩放仓位；当 `CRISIS` 触发全局停机时仅放行 `reduce_only` 平仓意图；
 - **HK 端双密钥校验**：`mt5_bridge.py` 对只读路由验证 `BRIDGE_HMAC_SECRET`，对 `/exec/*` 写路由强制校验独立请求头 `X-Exec-Timestamp` + `X-Exec-Signature`（`BRIDGE_EXEC_HMAC_SECRET`，±60s 防重放）+ 来源 IP 白名单（`100.75.93.73`）。
 
@@ -37,7 +37,7 @@ flowchart TB
         WF03["WF-03<br/>确定性信号执行流水线"]
         WF08["WF-08<br/>5min 三向对账 / TCA / Kill Switch"]
         SBX["断网只读 Docker 沙箱<br/>(复用 P3 strategy_sdk)"]
-        EXEC["quant-execution-engine :8704<br/>同源信号评估 + L0/L2 组合风控<br/>+ 确定性 intent_id + 写签名"]
+        EXEC["quant-exec :8704<br/>同源信号评估 + L0/L2 组合风控<br/>+ 确定性 intent_id + 写签名"]
         CLI["02_kill_switch_cli.py<br/>人类 CIO 紧急熔断/解锁 CLI"]
     end
 
@@ -279,7 +279,7 @@ NUC 不下达“再买 0.02 手”这种有状态易重单的增量指令，而�
 
 以下 4 项工程边界已获人类 CIO 全部按推荐方案拍板锁定，并补充 3 项代码核验衔接项：
 
-1. **执行通道隔离（读写分权）**：✅ **已定稿** — 新增独立 NUC 宿主机服务 `quant-execution-engine.service`（`172.17.0.1:8704`，避让 Global FRM `:8703`）+ 独立写签名密钥 `BRIDGE_EXEC_HMAC_SECRET`，与只读中继 `:8701` 物理拆离。
+1. **执行通道隔离（读写分权）**：✅ **已定稿** — 新增独立 NUC 宿主机服务 `quant-exec.service`（`172.17.0.1:8704`，避让 Global FRM `:8703`）+ 独立写签名密钥 `BRIDGE_EXEC_HMAC_SECRET`，与只读中继 `:8701` 物理拆离。
 2. **L2 组合最大回撤 -6.0% 触发时的默认动作**：✅ **已定稿** — 默认执行 **`freeze_only`**（撤挂单 + 禁开新仓 + 保留带 L3 止损的现有持仓 + 飞书 P0 触发 G9 复盘）；仅当人工显式触发 Kill Switch `flatten_and_freeze` 时才一键市价全平。
 3. **HK 端 `margin_level < 150%` 强减策略**：✅ **已定稿** — 启用自动按流动性优先强减 50% 仓位 + 2s 重测 + 锁定防新开 + HK 直连飞书 P0 告警。
 4. **P4 首批放行进入 `G5` Demo 模拟盘的策略范围**：✅ **已定稿** — Task 1 补齐 Swap/跳空后重跑基线 `G2 → G3 → G4`，经 `02_record_cio_signoff.py --promote-g5` 明确签字后，先放行 **1 个 `XAUUSD-ECN H1` 策略**连续运行 1~2 周收集真实滑点与掉期 TCA 数据。

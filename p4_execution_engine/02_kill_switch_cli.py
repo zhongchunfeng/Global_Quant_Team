@@ -288,6 +288,21 @@ def main(
         return 0 if 200 <= status_code < 300 else 1
 
     print(_redact_secret(json.dumps(parsed_resp, ensure_ascii=False, indent=2), token))
+    failed_tickets: list[object] = []
+    if isinstance(parsed_resp, dict):
+        raw_failed = parsed_resp.get("failed_tickets")
+        if not raw_failed and isinstance(parsed_resp.get("hk_resp"), dict):
+            raw_failed = parsed_resp["hk_resp"].get("failed_tickets")
+        if isinstance(raw_failed, (list, tuple, set)):
+            failed_tickets = list(raw_failed)
+        elif raw_failed:
+            failed_tickets = [raw_failed]
+    if failed_tickets:
+        print(
+            _redact_secret(f"[ERROR] 强平存在失败票据 failed_tickets={failed_tickets}，请立即登录 MT5 人工处置！", token),
+            file=sys.stderr,
+        )
+        return 1
     if status_code >= 400 or (isinstance(parsed_resp, dict) and parsed_resp.get("ok") is False):
         return 1
     return 0

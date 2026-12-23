@@ -11,6 +11,7 @@ import os
 import sys
 import threading
 import unittest
+from unittest import mock
 from pathlib import Path
 from typing import Any
 
@@ -1095,6 +1096,7 @@ class TestHTTPServerAndConfig(unittest.TestCase):
         svc = eng.ExecutionEngineService(
             pg_query=pg.query,
             gitea_fetcher=lambda _p, _r: SAMPLE_STRATEGY_SOURCE,
+            gitea_branch_checker=lambda _c: True,
             frm_fetcher=lambda: {"regime": "NORMAL", "global_position_scale": 1.0, "trading_halt_recommended": False, "bucket_risk_gates": []},
             hk_request=lambda _m, _p, _b: (200, {"ok": True}),
             sandbox_evaluator=lambda payload: eval_latest_signal.evaluate_latest_signal({**payload, "allow_local_fallback": True}),
@@ -1136,6 +1138,202 @@ class TestHTTPServerAndConfig(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_kill_switch_and_unlock_http_return_non_2xx_on_failure(self) -> None:
+        pg = FakePG()
+        svc = eng.ExecutionEngineService(
+            pg_query=pg.query,
+            gitea_fetcher=lambda _p, _r: SAMPLE_STRATEGY_SOURCE,
+            gitea_branch_checker=lambda _c: True,
+            frm_fetcher=lambda: {"regime": "NORMAL", "global_position_scale": 1.0, "trading_halt_recommended": False, "bucket_risk_gates": []},
+            hk_request=lambda _m, path, _b: (
+                (200, {"ok": True, "failed_tickets": [22]})
+                if path == "/exec/kill-switch"
+                else (403, {"ok": False, "detail": "forbidden"})
+            ),
+            sandbox_evaluator=lambda payload: eval_latest_signal.evaluate_latest_signal({**payload, "allow_local_fallback": True}),
+            hk_snapshot_fetcher=lambda: {"equity": 10000.0, "positions_by_magic": {}},
+            alert_sender=lambda _t, _b: None,
+            clock=lambda: 1_760_018_050,
+            exec_hmac_secret=b"http-test-secret",
+        )
+        server = eng.create_http_server("127.0.0.1", 0, service=svc, auth_token="secret-bearer")
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            headers = {"Authorization": "Bearer secret-bearer", "Content-Type": "application/json"}
+            conn.request("POST", "/exec/kill-switch", body=json.dumps({"scope": "all", "mode": "flatten_and_freeze", "reason": "drill"}), headers=headers)
+            resp_ks = conn.getresponse()
+            body_ks = json.loads(resp_ks.read().decode("utf-8"))
+            self.assertEqual(resp_ks.status, 502)
+            self.assertFalse(body_ks["ok"])
+            self.assertEqual(body_ks["failed_tickets"], [22])
+
+            conn.request("POST", "/exec/unlock", body=json.dumps({"unlock_bridge": True, "reason": "drill"}), headers=headers)
+            resp_un = conn.getresponse()
+            body_un = json.loads(resp_un.read().decode("utf-8"))
+            self.assertEqual(resp_un.status, 403)
+            self.assertFalse(body_un["ok"])
+            conn.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+class TestFinalReviewFixes(unittest.TestCase):
+    def _build_service(
+        self,
+        pg: FakePG,
+        *,
+        hk_handler: object | None = None,
+        snapshot: dict[str, object] | None = None,
+    ) -> tuple[eng.ExecutionEngineService, list[tuple[str, str, bytes]], list[tuple[str, str]]]:
+        hk_calls: list[tuple[str, str, bytes]] = []
+        alerts: list[tuple[str, str]] = []
+
+        def _hk(method: str, path: str, body: bytes) -> tuple[int, dict[str, object]]:
+            hk_calls.append((method, path, body))
+            if hk_handler is not None:
+                return hk_handler(method, path, body)  # type: ignore[operator]
+            if path.startswith("/exec/deals"):
+                return 200, {"deals": []}
+            return 200, {"ok": True, "status": "FILLED"}
+
+        svc = eng.ExecutionEngineService(
+            pg_query=pg.query,
+            gitea_fetcher=lambda _p, _r: SAMPLE_STRATEGY_SOURCE,
+            gitea_branch_checker=lambda _c: True,
+            frm_fetcher=lambda: {"regime": "NORMAL", "global_position_scale": 1.0, "trading_halt_recommended": False, "bucket_risk_gates": []},
+            hk_request=_hk,
+            sandbox_evaluator=lambda payload: eval_latest_signal.evaluate_latest_signal({**payload, "allow_local_fallback": True}),
+            hk_snapshot_fetcher=lambda: snapshot or {"equity": 10000.0, "positions_by_magic": {}},
+            alert_sender=lambda t, b: alerts.append((t, b)),
+            clock=lambda: 1_760_018_050,
+            exec_hmac_secret=b"final-fix-secret",
+        )
+        return svc, hk_calls, alerts
+
+    def test_emergency_closed_zeroes_expected_position_and_exposure_sql(self) -> None:
+        pg = FakePG()
+        pg.expected_positions = [{"strategy_id": "STRAT_A", "magic": 41001, "symbol": "XAUUSD-ECN", "expected_signed_lots": 0.0}]
+        svc, _hk, _alerts = self._build_service(pg, snapshot={"equity": 10000.0, "positions_by_magic": {}})
+        rec = svc.reconcile(1_760_018_050)
+        self.assertEqual(rec["drift_count"], 0)
+        rec_sql = next(sql for sql, _ in pg.sql_log if "/* EXPECTED_POSITIONS */" in sql)
+        self.assertIn("WHERE status IN ('filled', 'partial', 'emergency_closed')", rec_sql)
+        self.assertIn("WHEN status = 'emergency_closed' THEN 0::numeric", rec_sql)
+
+        svc.evaluate_and_dispatch({"strategy_id": "xau_demo_v1"})
+        open_sql = next(sql for sql, _ in pg.sql_log if "/* OPEN_EXPOSURES */" in sql)
+        self.assertIn("WHERE ei.status IN ('filled', 'partial', 'emergency_closed')", open_sql)
+        self.assertIn("status <> 'emergency_closed'", open_sql)
+        lock_sql = next(sql for sql, _ in pg.sql_log if "pg_advisory_xact_lock(9041003)" in sql)
+        self.assertIn("WHERE ei.status IN ('filled', 'partial', 'emergency_closed')", lock_sql)
+        self.assertIn("status <> 'emergency_closed'", lock_sql)
+
+    def test_auto_freeze_verifies_hk_ok_and_records_freeze_failed(self) -> None:
+        pg = FakePG()
+        pg.portfolio_state["hwm_equity"] = 10000.0
+        svc, _hk, alerts = self._build_service(
+            pg,
+            hk_handler=lambda _m, path, _b: (502, {"ok": False, "error": "hk down"}) if path == "/exec/kill-switch" else (200, {"deals": []}),
+            snapshot={
+                "equity": 9300.0,
+                "positions_by_magic": {"41001": [{"ticket": 10, "symbol": "XAUUSD-ECN", "type": 0, "volume": 0.02, "sl": 0.0}]},
+            },
+        )
+        # 1) reconcile: 裸奔单 + 回撤触线均因 HK 失败记录 freeze_failed:* 并升级 P0
+        rec = svc.reconcile(1_760_018_050)
+        self.assertTrue(any(a.startswith("freeze_failed:magic:41001:502") for a in rec["auto_actions"]))
+        self.assertTrue(any(a.startswith("freeze_failed:portfolio:502") for a in rec["auto_actions"]))
+        self.assertFalse(any(a in ("hk_freeze_magic:41001", "portfolio_freeze_only") for a in rec["auto_actions"]))
+        self.assertTrue(any("裸奔单自动冻结失败" in t for t, _ in alerts))
+        self.assertTrue(any("回撤触线自动冻结失败" in t for t, _ in alerts))
+
+        # 2) L2 -6% 冻结失败：不得谎报“已撤挂单禁开新仓”，审计 action 为 freeze_failed:portfolio_l2_dd:502
+        alerts.clear()
+        pg.sql_log.clear()
+        svc._apply_l2_freeze_actions(
+            strategy_id="STRAT_A",
+            magic=41001,
+            trace_id="tr-l2-fail",
+            l2_meta={"recommended_action": "freeze_only", "portfolio_dd_pct": -6.5},
+            reasons=["PORTFOLIO_MAX_DD_BREACH"],
+        )
+        self.assertTrue(any("自动冻结失败" in t for t, _ in alerts))
+        self.assertFalse(any("已撤挂单禁开新仓" in b for _, b in alerts))
+        all_sql = "\n".join(sql for sql, _ in pg.sql_log)
+        self.assertIn("freeze_failed:portfolio_l2_dd:502".encode("utf-8").hex(), all_sql)
+
+    def test_gate_artifact_query_filters_source_sha256(self) -> None:
+        pg = FakePG()
+        svc, _hk, _alerts = self._build_service(pg)
+        bars = _sample_bars(count=30, start_ts=1_760_000_000)
+        svc.evaluate_and_dispatch({"strategy_id": "xau_demo_v1", "bars": bars, "now_ts": 1_760_018_050})
+        ga_sql = next(sql for sql, _ in pg.sql_log if "/* GATE_ARTIFACT */" in sql)
+        self.assertIn("stage = 'G4' AND (payload ? 'source_sha256')", ga_sql)
+
+    def test_kill_switch_failed_tickets_sets_ok_false_and_alerts_p0(self) -> None:
+        pg = FakePG()
+        svc, _hk, alerts = self._build_service(
+            pg,
+            hk_handler=lambda _m, _p, _b: (200, {"ok": True, "failed_tickets": [77, 88]}),
+        )
+        res = svc.kill_switch({"scope": "all", "mode": "flatten_and_freeze", "reason": "drill", "operator": "cio"})
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["failed_tickets"], [77, 88])
+        self.assertTrue(any("强平失败" in t and "77" in b for t, b in alerts))
+
+    def test_frm_quant_service_token_priority_and_hk_default_url(self) -> None:
+        captured_headers: dict[str, str] = {}
+
+        class _DummyResp:
+            status = 200
+
+            def __enter__(self) -> "_DummyResp":
+                return self
+
+            def __exit__(self, *_a: object) -> bool:
+                return False
+
+            def read(self) -> bytes:
+                return b'{"regime":"NORMAL"}'
+
+        def _fake_urlopen(req: object, timeout: int = 0) -> _DummyResp:
+            captured_headers.clear()
+            captured_headers.update(dict(getattr(req, "headers", {})))
+            captured_headers["_url"] = str(getattr(req, "full_url", ""))
+            return _DummyResp()
+
+        with (
+            mock.patch.dict(os.environ, {"FRM_QUANT_SERVICE_TOKEN": "new-tok", "FRM_SERVICE_TOKEN": "old-tok"}, clear=False),
+            mock.patch.object(eng.urllib.request, "urlopen", side_effect=_fake_urlopen),
+        ):
+            eng._default_frm_fetcher()
+        self.assertEqual(captured_headers.get("X-frm-service-token"), "new-tok")
+
+        with (
+            mock.patch.dict(os.environ, {"FRM_QUANT_SERVICE_TOKEN": "", "FRM_SERVICE_TOKEN": "old-tok"}, clear=False),
+            mock.patch.object(eng.urllib.request, "urlopen", side_effect=_fake_urlopen),
+        ):
+            eng._default_frm_fetcher()
+        self.assertEqual(captured_headers.get("X-frm-service-token"), "old-tok")
+
+        env_clean = {k: v for k, v in os.environ.items() if k != "HK_BRIDGE_URL"}
+        with (
+            mock.patch.dict(os.environ, env_clean, clear=True),
+            mock.patch.object(eng.urllib.request, "urlopen", side_effect=_fake_urlopen),
+        ):
+            sender = eng._default_hk_request_factory(b"sec")
+            sender("GET", "/exec/deals?from_ts=0&to_ts=1", b"")
+        self.assertTrue(captured_headers["_url"].startswith("http://100.84.210.46:8700/exec/deals"))
+
+        script_text = (EXEC_DIR / "install_execution_engine.sh").read_text(encoding="utf-8")
+        self.assertIn("HK_BRIDGE_URL=http://100.84.210.46:8700", script_text)
+        self.assertIn("FRM_QUANT_SERVICE_TOKEN=", script_text)
+        self.assertNotIn("100.64.0.1", script_text)
 
 
 if __name__ == "__main__":

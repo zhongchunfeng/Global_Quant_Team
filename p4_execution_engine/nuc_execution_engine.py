@@ -580,7 +580,7 @@ def _default_gitea_branch_checker(git_commit: str) -> bool:
 
 def _default_frm_fetcher() -> dict[str, Any]:
     frm_url = os.environ.get("FRM_RISK_GATE_URL", "http://172.17.0.1:8703/api/v1/quant-team/risk-gate")
-    frm_token = os.environ.get("FRM_SERVICE_TOKEN", "").strip()
+    frm_token = (os.environ.get("FRM_QUANT_SERVICE_TOKEN") or os.environ.get("FRM_SERVICE_TOKEN") or "").strip()
     headers = {"Accept": "application/json"}
     if frm_token:
         headers["X-FRM-Service-Token"] = frm_token
@@ -590,7 +590,7 @@ def _default_frm_fetcher() -> dict[str, Any]:
 
 
 def _default_hk_request_factory(exec_secret: bytes) -> Callable[[str, str, bytes], tuple[int, dict[str, Any]]]:
-    hk_base = os.environ.get("HK_BRIDGE_URL", "http://100.64.0.1:8700").rstrip("/")
+    hk_base = os.environ.get("HK_BRIDGE_URL", "http://100.84.210.46:8700").rstrip("/")
 
     def _send(method: str, path_and_query: str, body: bytes = b"") -> tuple[int, dict[str, Any]]:
         headers = build_exec_hmac_headers(exec_secret, method, path_and_query, body)
@@ -978,7 +978,7 @@ SELECT /* STRATEGY */ row_to_json(t)::text FROM (
 SELECT /* GATE_ARTIFACT */ row_to_json(t)::text FROM (
   SELECT strategy_id, stage, kind, git_commit, author, payload
   FROM gate_artifact
-  WHERE strategy_id = :'sid' AND stage = 'G4'
+  WHERE strategy_id = :'sid' AND stage = 'G4' AND (payload ? 'source_sha256')
   ORDER BY created_at DESC
   LIMIT 1
 ) t;
@@ -1161,16 +1161,17 @@ SELECT /* HITL_SIGNOFF */ row_to_json(t)::text FROM (
             active_cte = f"""(
   WITH latest_filled AS (
     SELECT DISTINCT ON (ei.strategy_id, ei.magic, ei.symbol)
-      ei.strategy_id, ei.magic, ei.symbol, ei.action,
+      ei.strategy_id, ei.magic, ei.symbol, ei.status, ei.action,
       ei.target_direction, ei.target_lots, ei.l2_check
     FROM exec_intent ei
-    WHERE ei.status IN ('filled', 'partial')
+    WHERE ei.status IN ('filled', 'partial', 'emergency_closed')
     ORDER BY ei.strategy_id, ei.magic, ei.symbol, ei.bar_time DESC, ei.updated_at DESC
   ),
   active_open AS (
     SELECT strategy_id, magic, symbol, target_direction, target_lots, l2_check
     FROM latest_filled
-    WHERE COALESCE(target_lots, 0) > 0
+    WHERE status <> 'emergency_closed'
+      AND COALESCE(target_lots, 0) > 0
       AND action IN ('open', 'add', 'reverse', 'reduce')
       AND CASE WHEN target_direction ~ '^-?[0-9]+$' THEN target_direction::int ELSE 0 END <> 0
     UNION ALL
@@ -1236,6 +1237,10 @@ COMMIT;
         raw = self._pg_query(sql, None)
         return _parse_persist_gate(raw)
 
+    @staticmethod
+    def _is_hk_ok(code: int, resp: Any) -> bool:
+        return 200 <= code < 300 and isinstance(resp, dict) and bool(resp.get("ok"))
+
     def _apply_l2_freeze_actions(
         self,
         *,
@@ -1261,21 +1266,36 @@ COMMIT;
                 },
                 ensure_ascii=False,
             ).encode("utf-8")
-            self._hk_request("POST", "/exec/kill-switch", ks_body)
-            self._alert(
-                "L2 组合最大回撤触线冻结 (freeze_only)",
-                f"dd={l2_meta['portfolio_dd_pct']}% <= {PORTFOLIO_FREEZE_DD_PCT}%，已撤挂单禁开新仓（保留带 SL 持仓）。",
-            )
+            ks_code, ks_resp = self._hk_request("POST", "/exec/kill-switch", ks_body)
+            hk_ok = self._is_hk_ok(ks_code, ks_resp)
+            freeze_action = "portfolio_freeze_only" if hk_ok else f"freeze_failed:portfolio_l2_dd:{ks_code}"
+            if hk_ok:
+                self._alert(
+                    "L2 组合最大回撤触线冻结 (freeze_only)",
+                    f"dd={l2_meta['portfolio_dd_pct']}% <= {PORTFOLIO_FREEZE_DD_PCT}%，已撤挂单禁开新仓（保留带 SL 持仓）。",
+                )
+            else:
+                self._alert(
+                    "L2 组合最大回撤自动冻结失败 (P0 最高紧急)",
+                    f"dd={l2_meta['portfolio_dd_pct']}% <= {PORTFOLIO_FREEZE_DD_PCT}%，HK /exec/kill-switch 失败 status={ks_code} resp={ks_resp}，请立即人工介入！",
+                )
             self._record_audit(
                 trace_id=trace_id,
                 workflow_id="WF-03",
                 ref_id=strategy_id,
                 actor="l2_guard",
-                action="portfolio_freeze_only",
+                action=freeze_action,
                 strategy_id=strategy_id,
                 defense_line="OPS_EXEC",
                 veto_flag=True,
-                verdict={"reasons": reasons, "l2_meta": l2_meta, "mode": "freeze_only"},
+                verdict={
+                    "reasons": reasons,
+                    "l2_meta": l2_meta,
+                    "mode": "freeze_only",
+                    "hk_freeze_ok": hk_ok,
+                    "hk_status": ks_code,
+                    "hk_resp": ks_resp,
+                },
             )
 
         if l2_meta.get("recommended_strategy_status") == "PAUSED":
@@ -1519,16 +1539,17 @@ SELECT /* MARKET_BARS */ coalesce(json_agg(row_to_json(b) ORDER BY b.time ASC), 
 SELECT /* OPEN_EXPOSURES */ coalesce(json_agg(row_to_json(e)), '[]'::json)::text FROM (
   WITH latest_filled AS (
     SELECT DISTINCT ON (ei.strategy_id, ei.magic, ei.symbol)
-      ei.strategy_id, ei.magic, ei.symbol, ei.action,
+      ei.strategy_id, ei.magic, ei.symbol, ei.status, ei.action,
       ei.target_direction, ei.target_lots, ei.l2_check
     FROM exec_intent ei
-    WHERE ei.status IN ('filled', 'partial')
+    WHERE ei.status IN ('filled', 'partial', 'emergency_closed')
     ORDER BY ei.strategy_id, ei.magic, ei.symbol, ei.bar_time DESC, ei.updated_at DESC
   ),
   active_open AS (
     SELECT strategy_id, magic, symbol, target_direction, target_lots, l2_check
     FROM latest_filled
-    WHERE COALESCE(target_lots, 0) > 0
+    WHERE status <> 'emergency_closed'
+      AND COALESCE(target_lots, 0) > 0
       AND action IN ('open', 'add', 'reverse', 'reduce')
       AND CASE WHEN target_direction ~ '^-?[0-9]+$' THEN target_direction::int ELSE 0 END <> 0
     UNION ALL
@@ -1918,9 +1939,13 @@ SELECT /* EXPECTED_POSITIONS */ coalesce(json_agg(row_to_json(t)), '[]'::json)::
   FROM (
     SELECT DISTINCT ON (magic, symbol)
       strategy_id, magic, symbol,
-      (CASE WHEN target_direction ~ '^-?[0-9]+$' THEN target_direction::numeric ELSE 0 END * target_lots) AS expected_signed_lots
+      (CASE
+        WHEN status = 'emergency_closed' THEN 0::numeric
+        WHEN target_direction ~ '^-?[0-9]+$' THEN target_direction::numeric * target_lots
+        ELSE 0::numeric
+      END) AS expected_signed_lots
     FROM exec_intent
-    WHERE status IN ('filled', 'partial')
+    WHERE status IN ('filled', 'partial', 'emergency_closed')
     ORDER BY magic, symbol, bar_time DESC, updated_at DESC
   ) latest
 ) t;
@@ -1971,8 +1996,15 @@ SELECT /* EXPECTED_POSITIONS */ coalesce(json_agg(row_to_json(t)), '[]'::json)::
                 {"scope": "magic", "magic": m_val, "mode": "freeze_only", "reason": "NAKED_SL_DETECTED"},
                 ensure_ascii=False,
             ).encode("utf-8")
-            self._hk_request("POST", "/exec/kill-switch", ks_body)
-            auto_actions.append(f"hk_freeze_magic:{m_val}")
+            ks_code, ks_resp = self._hk_request("POST", "/exec/kill-switch", ks_body)
+            if self._is_hk_ok(ks_code, ks_resp):
+                auto_actions.append(f"hk_freeze_magic:{m_val}")
+            else:
+                auto_actions.append(f"freeze_failed:magic:{m_val}:{ks_code}")
+                self._alert(
+                    "WF-08 裸奔单自动冻结失败 (P0 最高紧急)",
+                    f"magic={m_val}, http_status={ks_code}, resp={ks_resp}，请立即登录 HK MT5 人工处置！",
+                )
 
         # 更新组合 L2 回撤状态
         dd_triggered = False
@@ -1995,8 +2027,15 @@ SELECT /* EXPECTED_POSITIONS */ coalesce(json_agg(row_to_json(t)), '[]'::json)::
                     {"scope": "all", "mode": "freeze_only", "reason": "L2_RECONCILE_MAX_DD_BREACH"},
                     ensure_ascii=False,
                 ).encode("utf-8")
-                self._hk_request("POST", "/exec/kill-switch", ks_body)
-                auto_actions.append("portfolio_freeze_only")
+                ks_code, ks_resp = self._hk_request("POST", "/exec/kill-switch", ks_body)
+                if self._is_hk_ok(ks_code, ks_resp):
+                    auto_actions.append("portfolio_freeze_only")
+                else:
+                    auto_actions.append(f"freeze_failed:portfolio:{ks_code}")
+                    self._alert(
+                        "WF-08 回撤触线自动冻结失败 (P0 最高紧急)",
+                        f"dd={dd_pct}%, http_status={ks_code}, resp={ks_resp}，请立即登录 HK MT5 人工处置！",
+                    )
             elif dd_pct <= PORTFOLIO_WARN_DD_PCT and new_status == "ACTIVE":
                 new_status = "WARN"
             self._update_risk_state(
@@ -2082,11 +2121,25 @@ SELECT /* EXPECTED_POSITIONS */ coalesce(json_agg(row_to_json(t)), '[]'::json)::
             ensure_ascii=False,
         ).encode("utf-8")
         code, hk_resp = self._hk_request("POST", "/exec/kill-switch", body)
-        ok = 200 <= code < 300 and bool(hk_resp.get("ok", True))
+        raw_failed = hk_resp.get("failed_tickets") if isinstance(hk_resp, dict) else None
+        if isinstance(raw_failed, (list, tuple, set)):
+            failed_tickets = list(raw_failed)
+        elif raw_failed:
+            failed_tickets = [raw_failed]
+        else:
+            failed_tickets = []
+        hk_ok = isinstance(hk_resp, dict) and bool(hk_resp.get("ok", True))
+        ok = 200 <= code < 300 and hk_ok and not failed_tickets
 
-        if ok and scope == "all":
+        if failed_tickets:
+            self._alert(
+                f"Kill Switch 强平失败 (P0 {scope}/{mode})",
+                f"reason={reason}, operator={operator}, http_status={code}, failed_tickets={failed_tickets}",
+            )
+
+        if 200 <= code < 300 and (ok or bool(failed_tickets)) and scope == "all":
             self._update_risk_state(scope_key="PORTFOLIO", status="FROZEN", reason=f"HITL:{reason}")
-        elif ok and scope == "magic" and payload.get("strategy_id"):
+        elif 200 <= code < 300 and (ok or bool(failed_tickets)) and scope == "magic" and payload.get("strategy_id"):
             self._update_risk_state(
                 scope_key=f"STRAT:{_safe_identifier(str(payload['strategy_id']), 'strategy_id')}",
                 status="FROZEN",
@@ -2103,9 +2156,16 @@ SELECT /* EXPECTED_POSITIONS */ coalesce(json_agg(row_to_json(t)), '[]'::json)::
             defense_line="HITL_HUMAN",
             hitl_status="approved_by_human",
             veto_flag=True,
-            verdict={"ok": ok, "scope": scope, "mode": mode, "reason": reason, "hk_resp": hk_resp},
+            verdict={
+                "ok": ok,
+                "scope": scope,
+                "mode": mode,
+                "reason": reason,
+                "failed_tickets": failed_tickets,
+                "hk_resp": hk_resp,
+            },
         )
-        return {"ok": ok, "http_status": code, "hk_resp": hk_resp}
+        return {"ok": ok, "http_status": code, "failed_tickets": failed_tickets, "hk_resp": hk_resp}
 
     def unlock(self, payload: dict[str, Any]) -> dict[str, Any]:
         """人工解锁：透传 HK /exec/admin/unlock 并恢复 PG 风控状态为 ACTIVE。"""
@@ -2244,11 +2304,18 @@ def create_http_server(
                 if parsed.path == "/exec/reconcile":
                     self._send_json(200, service.reconcile(body.get("now_ts")))
                     return
-                if parsed.path == "/exec/kill-switch":
-                    self._send_json(200, service.kill_switch(body))
-                    return
-                if parsed.path == "/exec/unlock":
-                    self._send_json(200, service.unlock(body))
+                if parsed.path in ("/exec/kill-switch", "/exec/unlock"):
+                    res = service.kill_switch(body) if parsed.path == "/exec/kill-switch" else service.unlock(body)
+                    raw_status = res.get("http_status")
+                    if res.get("ok") is False:
+                        resp_code = (
+                            int(raw_status)
+                            if isinstance(raw_status, int) and not isinstance(raw_status, bool) and 400 <= raw_status <= 599
+                            else 502
+                        )
+                    else:
+                        resp_code = 200
+                    self._send_json(resp_code, res)
                     return
                 self._send_json(404, {"detail": "Not found"})
             except ValueError as exc:

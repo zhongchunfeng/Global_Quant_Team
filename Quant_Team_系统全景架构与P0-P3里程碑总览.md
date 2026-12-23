@@ -110,7 +110,7 @@ last_updated: 2026-12-23
 
 ### 模块 6：AAIA 黑匣子、审批 CLI 与全栈指挥中心 V3（P3.5 / P3.6 / P3.7 / P4）
 - **核心 CLI**：[02_record_cio_signoff.py](./p3_5_aaia_blackbox/02_record_cio_signoff.py)、[03_aaia_audit_runner.py](./p3_5_aaia_blackbox/03_aaia_audit_runner.py)、[04_explain_decision.py](./p3_5_aaia_blackbox/04_explain_decision.py)、[05_approve_universe_proposal.py](./p3_5_aaia_blackbox/05_approve_universe_proposal.py)、[02_kill_switch_cli.py](./p4_execution_engine/02_kill_switch_cli.py)。
-- **Docker Web 指挥中心 V3（`:8710`）**：[web_console/](./p3_5_aaia_blackbox/web_console/)（7 大功能视图含「全球风险历史(L0)」+ P4 只读执行与对账监控面板 `/api/p4/execution-summary`（零写权、零 `EXEC_AUTH_TOKEN`）+ Mac `:8650` 在线模型热切 + 动态品种诊断 + Chrome DevTools 7/7 QA 清零 + 全 Token 实时脱敏）。
+- **Docker Web 指挥中心 V3（`:8710`）**：[web_console/](./p3_5_aaia_blackbox/web_console/)（7 大功能视图含「全球风险历史(L0)」+ P4 只读执行与对账监控面板 `/api/execution/summary`（零写权、零 `EXEC_AUTH_TOKEN`）+ Mac `:8650` 在线模型热切 + 动态品种诊断 + Chrome DevTools 7/7 QA 清零 + 全 Token 实时脱敏）。
 
 ---
 

@@ -235,6 +235,8 @@ class TestP4N8nWorkflows(unittest.TestCase):
         urls = [str(n.get("parameters", {}).get("url", "")) for n in http_nodes]
         self.assertTrue(any("172.17.0.1:8704/exec/reconcile" in u for u in urls), "WF-08 缺少 /exec/reconcile")
         self.assertTrue(any("172.17.0.1:8704/exec/kill-switch" in u for u in urls), "WF-08 缺少 /exec/kill-switch")
+        reconcile_node = next(n for n in http_nodes if "172.17.0.1:8704/exec/reconcile" in str(n.get("parameters", {}).get("url", "")))
+        self.assertFalse(reconcile_node.get("retryOnFail", False), "WF-08 有副作用 /exec/reconcile 严禁开启 retryOnFail")
 
         # 3. 对账 15 分钟冷却防风暴 + 校验 r.ok === true + P0 对齐真实字段 + 稳定冷却键
         self.assertRegex(raw, r"15\s*\*\s*60\s*\*\s*1000", "WF-08 必须内置 15 分钟同类告警冷却")

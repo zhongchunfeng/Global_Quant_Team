@@ -124,14 +124,14 @@ sudo chmod 600 /etc/quant-bridge/execution.env
 sudo "${EDITOR:-vi}" /etc/quant-bridge/execution.env
 ```
 
-核对 `/etc/quant-bridge/execution.env` 中以下核心项已正确填入（注意 `install_execution_engine.sh` 生成的 `HK_BRIDGE_URL` 占位默认为 `http://100.64.0.1:8700`，需改为 HK 实机 Tailscale IP）：
+核对 `/etc/quant-bridge/execution.env` 中以下核心项已正确填入（`install_execution_engine.sh` 生成的 `HK_BRIDGE_URL` 默认即为 HK 实机 Tailscale IP `http://100.84.210.46:8700`）：
 - `EXEC_AUTH_TOKEN=<脚本已自动生成，保留并记录供 n8n WF-03/08 与 CLI 使用>`
 - `BRIDGE_EXEC_HMAC_SECRET=<与 Step 2 HK 端一致的独立 64 位 hex 写密钥>`
 - `HK_BRIDGE_URL=http://100.84.210.46:8700`
 - `NUC_RELAY_URL=http://172.17.0.1:8701`
 - `RELAY_AUTH_TOKEN=<与 quant-bridge-relay 一致的只读中继 Token>`
 - `FRM_RISK_GATE_URL=http://172.17.0.1:8703/api/v1/quant-team/risk-gate`
-- `FRM_SERVICE_TOKEN=<与 ~/docker/global_frm_dashboard/.env 中 FRM_QUANT_SERVICE_TOKEN 一致>`
+- `FRM_QUANT_SERVICE_TOKEN=<与 ~/docker/global_frm_dashboard/.env 中 FRM_QUANT_SERVICE_TOKEN 一致（引擎向后兼容回退 FRM_SERVICE_TOKEN）>`
 - `GITEA_URL=http://127.0.0.1:3001`
 - `GITEA_REPO=quant_cio/quant-strategies`
 - `GITEA_TOKEN=<只读拉取 G5 源码的 Gitea Token>`
