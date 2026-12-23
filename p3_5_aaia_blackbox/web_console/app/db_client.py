@@ -676,3 +676,157 @@ def fetch_risk_vertex_history(settings: Settings, symbol: str, days: int = 180) 
         return run_psql_json(settings, sql)
     except Exception as exc:
         return {"symbol": sym, "count": 0, "rows": [], "error": redact_line(str(exc))}
+
+
+def _empty_p4_summary(error: str | None = None) -> dict[str, Any]:
+    res: dict[str, Any] = {
+        "p4_ready": False,
+        "portfolio_risk_states": [],
+        "recent_intents": [],
+        "recent_deals": [],
+        "tca_summary": {
+            "deal_count": 0,
+            "avg_slippage_points": None,
+            "total_swap": 0.0,
+            "total_commission": 0.0,
+            "total_profit": 0.0,
+        },
+        "recent_reconciles": [],
+    }
+    if error:
+        res["error"] = error
+    return res
+
+
+def fetch_p4_execution_summary(settings: Settings, limit: int = 30) -> dict[str, Any]:
+    """纯只读聚合 P4 执行闭环表（缺表或缺 P4 扩展列时优雅降级，不抛异常）。"""
+    safe_limit = max(1, min(int(limit), 100))
+    # 先用元数据探针确认 P4 表与 exec_intent 扩展列存在，避免 PG 解析期直接报 relation does not exist
+    probe_sql = """
+    SELECT json_build_object(
+      'p4_ready',
+      (
+        to_regclass('public.execution_deals') IS NOT NULL
+        AND to_regclass('public.portfolio_risk_state') IS NOT NULL
+        AND to_regclass('public.reconcile_audit') IS NOT NULL
+        AND to_regclass('public.exec_intent') IS NOT NULL
+        AND EXISTS (
+          SELECT 1
+          FROM information_schema.columns
+          WHERE table_schema = 'public'
+            AND table_name = 'exec_intent'
+            AND column_name = 'magic'
+        )
+      )
+    )::text;
+    """
+    try:
+        probe = run_psql_json(settings, probe_sql)
+        if not isinstance(probe, dict) or not probe.get("p4_ready"):
+            return _empty_p4_summary()
+
+        # 仅选取最小只读展示列，刻意排除 l1_check/l2_check/drift_detail 内部明细 JSON
+        agg_sql = f"""
+        WITH risk_q AS (
+          SELECT
+            scope_key,
+            status,
+            current_dd_pct::float8 AS current_dd_pct,
+            hwm_equity::float8 AS hwm_equity,
+            day_start_equity::float8 AS day_start_equity,
+            day_anchor_date::text AS day_anchor_date,
+            reason,
+            updated_at::text AS updated_at
+          FROM portfolio_risk_state
+          ORDER BY CASE WHEN scope_key = 'PORTFOLIO' THEN 0 ELSE 1 END, scope_key ASC
+          LIMIT {safe_limit}
+        ),
+        intents_q AS (
+          SELECT
+            intent_id,
+            strategy_id,
+            magic,
+            symbol,
+            timeframe,
+            bar_time::text AS bar_time,
+            action,
+            target_direction,
+            target_lots::float8 AS target_lots,
+            sl_points::float8 AS sl_points,
+            tp_points::float8 AS tp_points,
+            expected_price::float8 AS expected_price,
+            status,
+            trace_id,
+            created_at::text AS created_at,
+            updated_at::text AS updated_at
+          FROM exec_intent
+          ORDER BY created_at DESC
+          LIMIT {safe_limit}
+        ),
+        deals_q AS (
+          SELECT
+            deal_ticket::text AS deal_ticket,
+            order_ticket::text AS order_ticket,
+            position_ticket::text AS position_ticket,
+            intent_id,
+            strategy_id,
+            magic,
+            symbol,
+            side,
+            entry_type,
+            volume::float8 AS volume,
+            expected_price::float8 AS expected_price,
+            exec_price::float8 AS exec_price,
+            slippage_points::float8 AS slippage_points,
+            commission::float8 AS commission,
+            swap::float8 AS swap,
+            profit::float8 AS profit,
+            deal_time::text AS deal_time
+          FROM execution_deals
+          ORDER BY deal_time DESC
+          LIMIT {safe_limit}
+        ),
+        tca_q AS (
+          SELECT
+            count(*)::int AS deal_count,
+            round(avg(slippage_points)::numeric, 4)::float8 AS avg_slippage_points,
+            COALESCE(round(sum(swap)::numeric, 4), 0)::float8 AS total_swap,
+            COALESCE(round(sum(commission)::numeric, 4), 0)::float8 AS total_commission,
+            COALESCE(round(sum(profit)::numeric, 4), 0)::float8 AS total_profit
+          FROM deals_q
+        ),
+        rec_q AS (
+          SELECT
+            reconcile_id,
+            ts::text AS ts,
+            drift_count::int AS drift_count,
+            naked_sl_count::int AS naked_sl_count,
+            orphan_count::int AS orphan_count,
+            auto_action,
+            resolved
+          FROM reconcile_audit
+          ORDER BY ts DESC
+          LIMIT {safe_limit}
+        )
+        SELECT json_build_object(
+          'p4_ready', true,
+          'portfolio_risk_states', COALESCE((SELECT json_agg(row_to_json(risk_q)) FROM risk_q), '[]'::json),
+          'recent_intents', COALESCE((SELECT json_agg(row_to_json(intents_q)) FROM intents_q), '[]'::json),
+          'recent_deals', COALESCE((SELECT json_agg(row_to_json(deals_q)) FROM deals_q), '[]'::json),
+          'tca_summary', (SELECT row_to_json(tca_q) FROM tca_q),
+          'recent_reconciles', COALESCE((SELECT json_agg(row_to_json(rec_q)) FROM rec_q), '[]'::json)
+        )::text;
+        """
+        data = run_psql_json(settings, agg_sql)
+        if not isinstance(data, dict):
+            return _empty_p4_summary()
+        return {
+            "p4_ready": True,
+            "portfolio_risk_states": list(data.get("portfolio_risk_states") or []),
+            "recent_intents": list(data.get("recent_intents") or []),
+            "recent_deals": list(data.get("recent_deals") or []),
+            "tca_summary": data.get("tca_summary") or _empty_p4_summary()["tca_summary"],
+            "recent_reconciles": list(data.get("recent_reconciles") or []),
+        }
+    except Exception as exc:
+        return _empty_p4_summary(error=redact_line(str(exc)))

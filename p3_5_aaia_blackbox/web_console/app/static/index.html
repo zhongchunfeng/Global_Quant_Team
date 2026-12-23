@@ -178,6 +178,129 @@
             </div>
           </div>
         </div>
+
+        <div class="card p4-exec-panel" id="p4-exec-panel">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">P4 执行与对账监控 (只读)</h2>
+              <div class="card-sub" id="p4-exec-subtitle">组合风控态 · 近 30 条意图 · 近 30 笔成交 TCA · 最近三向对账摘要（严禁 Web 端触发下单或熔断）</div>
+            </div>
+            <span class="badge" id="p4-exec-badge">只读 · 检测中</span>
+          </div>
+          <div id="p4-exec-notice" class="card-sub hidden"></div>
+
+          <div class="kpi-grid p4-kpi-grid">
+            <div class="kpi-card">
+              <div class="kpi-top"><span>组合风控态</span><span class="badge" id="p4-port-status-badge">--</span></div>
+              <div class="kpi-value mono" id="p4-port-status">--</div>
+              <div class="kpi-foot" id="p4-port-foot">PORTFOLIO 状态与当前回撤</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-top"><span>平均滑点 (近 30 笔)</span><span class="badge blue">TCA</span></div>
+              <div class="kpi-value mono" id="p4-avg-slip">--</div>
+              <div class="kpi-foot" id="p4-deal-count-foot">成交笔数 --</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-top"><span>累计 Swap (近 30 笔)</span><span class="badge">Swap</span></div>
+              <div class="kpi-value mono" id="p4-total-swap">--</div>
+              <div class="kpi-foot" id="p4-tca-cost-foot">佣金 -- · 净盈亏 --</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-top"><span>最近对账漂移数</span><span class="badge" id="p4-rec-badge">WF-08</span></div>
+              <div class="kpi-value mono" id="p4-rec-drift">--</div>
+              <div class="kpi-foot" id="p4-rec-foot">裸奔 SL -- · 孤儿单 --</div>
+            </div>
+          </div>
+
+          <div class="p4-tables-stack">
+            <div>
+              <h3 class="p4-table-title" id="p4-risk-caption">组合与策略风控态</h3>
+              <div tabindex="0" role="region" aria-labelledby="p4-risk-caption" class="p4-table-wrap">
+                <table class="data-table p4-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">作用域</th>
+                      <th scope="col">状态</th>
+                      <th scope="col">回撤 %</th>
+                      <th scope="col">高水位净值</th>
+                      <th scope="col">原因</th>
+                      <th scope="col">更新时间</th>
+                    </tr>
+                  </thead>
+                  <tbody id="p4-risk-tbody">
+                    <tr><td colspan="6" class="card-sub">等待加载风控状态...</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div>
+              <h3 class="p4-table-title" id="p4-intents-caption">近 30 条执行意图 (脱敏只读)</h3>
+              <div tabindex="0" role="region" aria-labelledby="p4-intents-caption" class="p4-table-wrap">
+                <table class="data-table p4-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">时间</th>
+                      <th scope="col">策略</th>
+                      <th scope="col">品种</th>
+                      <th scope="col">动作</th>
+                      <th scope="col">手数</th>
+                      <th scope="col">状态</th>
+                      <th scope="col">Trace ID</th>
+                    </tr>
+                  </thead>
+                  <tbody id="p4-intents-tbody">
+                    <tr><td colspan="7" class="card-sub">等待加载执行意图...</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div>
+              <h3 class="p4-table-title" id="p4-deals-caption">近 30 笔真实成交 TCA</h3>
+              <div tabindex="0" role="region" aria-labelledby="p4-deals-caption" class="p4-table-wrap">
+                <table class="data-table p4-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">成交时间</th>
+                      <th scope="col">品种</th>
+                      <th scope="col">方向</th>
+                      <th scope="col">手数</th>
+                      <th scope="col">期望价</th>
+                      <th scope="col">成交价</th>
+                      <th scope="col">滑点 (pts)</th>
+                      <th scope="col">Swap</th>
+                    </tr>
+                  </thead>
+                  <tbody id="p4-deals-tbody">
+                    <tr><td colspan="8" class="card-sub">等待加载成交 TCA...</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div>
+              <h3 class="p4-table-title" id="p4-reconciles-caption">最近三向对账审计</h3>
+              <div tabindex="0" role="region" aria-labelledby="p4-reconciles-caption" class="p4-table-wrap">
+                <table class="data-table p4-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">时间</th>
+                      <th scope="col">漂移</th>
+                      <th scope="col">裸奔 SL</th>
+                      <th scope="col">孤儿单</th>
+                      <th scope="col">自动动作</th>
+                      <th scope="col">已解决</th>
+                    </tr>
+                  </thead>
+                  <tbody id="p4-reconciles-tbody">
+                    <tr><td colspan="6" class="card-sub">等待加载对账摘要...</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
       </section>
 
       <!-- ==================== 视图 1.5：V4.0 全球风险控制面 (FRM) · 历史记录 · 全栈十席风险数据模型 ==================== -->

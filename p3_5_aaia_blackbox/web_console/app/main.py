@@ -38,6 +38,7 @@ from db_client import (
     fetch_l0_snapshot_logs,
     fetch_n8n_and_strategies,
     fetch_overview_daily,
+    fetch_p4_execution_summary,
     fetch_risk_model_snapshot_detail,
     fetch_risk_model_snapshots,
     fetch_risk_vertex_history,
@@ -1034,6 +1035,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         data["n8n_public_url"] = cfg.n8n_public_url
         data["n8n_lan_url"] = cfg.n8n_lan_url
         return data
+
+    # ---- P4 执行与对账监控（严格纯只读 GET，零执行密钥与零写权） ----
+    @app.get("/api/execution/summary")
+    async def api_execution_summary(
+        limit: int = 30,
+        user: str = Depends(require_auth),
+    ) -> dict[str, Any]:
+        safe_limit = max(1, min(int(limit), 100))
+        return await asyncio.to_thread(fetch_p4_execution_summary, cfg, safe_limit)
 
     # ---- 8 个 Python 脚本 + WF-06/WF-09 受控执行入口 ----
     @app.post("/api/jobs/smoke_tool_calling")
