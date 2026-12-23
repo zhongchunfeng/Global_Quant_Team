@@ -99,6 +99,89 @@ class TestSignalParityComparator(unittest.TestCase):
         self.assertFalse(res["passed"])
         self.assertEqual(len(res["mismatches"]), 3)
 
+    def test_malformed_inputs_bool_missing_fields_nonfinite_and_duplicates_fail_closed(self) -> None:
+        # 1) 非 list 入参
+        bad_type = self.mod.compare_replay_vs_live_signals("oops", [])  # type: ignore[arg-type]
+        self.assertFalse(bad_type["passed"])
+        self.assertEqual(bad_type["match_rate"], 0.0)
+        self.assertEqual(bad_type["mismatches"][0]["reason"], "INVALID_INPUT_TYPE")
+
+        # 2) 非 Mapping 元素 / 非法 bar_time
+        bad_elems = self.mod.compare_replay_vs_live_signals(
+            ["not-a-dict", {"bar_time": True, "direction": 1}],
+            [{"bar_time": 1000, "direction": 1}],
+        )
+        self.assertFalse(bad_elems["passed"])
+        self.assertEqual(bad_elems["matched"], 0)
+        self.assertEqual(bad_elems["total"], 3)
+
+        # 3) 缺方向、bool 伪装方向、越界方向
+        bad_dir = self.mod.compare_replay_vs_live_signals(
+            [
+                {"bar_time": 1000},
+                {"bar_time": 2000, "direction": True},
+                {"bar_time": 3000, "direction": 2},
+            ],
+            [
+                {"bar_time": 1000, "target_direction": 1},
+                {"bar_time": 2000, "target_direction": 1},
+                {"bar_time": 3000, "target_direction": 1},
+            ],
+        )
+        self.assertFalse(bad_dir["passed"])
+        self.assertEqual(bad_dir["matched"], 0)
+        self.assertEqual(bad_dir["total"], 3)
+
+        # 4) 单侧缺 symbol 或单侧缺 lots 严禁静默跳过
+        one_side_missing = self.mod.compare_replay_vs_live_signals(
+            [
+                {"bar_time": 1000, "symbol": "XAUUSD-ECN", "direction": 1},
+                {"bar_time": 2000, "direction": 1, "lots": 0.02},
+            ],
+            [
+                {"bar_time": 1000, "target_direction": 1},
+                {"bar_time": 2000, "target_direction": 1},
+            ],
+        )
+        self.assertFalse(one_side_missing["passed"])
+        self.assertEqual(one_side_missing["matched"], 0)
+        reasons = {m["reason"] for m in one_side_missing["mismatches"]}
+        self.assertIn("SYMBOL_MISSING_ONE_SIDE", reasons)
+        self.assertIn("LOTS_MISSING_ONE_SIDE", reasons)
+
+        # 5) 负数、NaN、Inf、bool 手数全部 Fail-Closed
+        bad_lots = self.mod.compare_replay_vs_live_signals(
+            [
+                {"bar_time": 1000, "direction": 1, "lots": -0.01},
+                {"bar_time": 2000, "direction": 1, "lots": float("nan")},
+                {"bar_time": 3000, "direction": 1, "lots": float("inf")},
+                {"bar_time": 4000, "direction": 1, "lots": True},
+            ],
+            [
+                {"bar_time": 1000, "target_direction": 1, "target_lots": 0.01},
+                {"bar_time": 2000, "target_direction": 1, "target_lots": 0.01},
+                {"bar_time": 3000, "target_direction": 1, "target_lots": 0.01},
+                {"bar_time": 4000, "target_direction": 1, "target_lots": 0.01},
+            ],
+        )
+        self.assertFalse(bad_lots["passed"])
+        self.assertEqual(bad_lots["matched"], 0)
+
+        # 6) 重复 bar_time 必须计入 total 分母，禁止 match_rate == 1.0 虚高
+        dup_res = self.mod.compare_replay_vs_live_signals(
+            [
+                {"bar_time": 1000, "direction": 1, "lots": 0.02},
+                {"bar_time": 1000, "direction": 1, "lots": 0.02},
+            ],
+            [
+                {"bar_time": 1000, "target_direction": 1, "target_lots": 0.02},
+            ],
+        )
+        self.assertFalse(dup_res["passed"])
+        self.assertEqual(dup_res["total"], 2)
+        self.assertEqual(dup_res["matched"], 1)
+        self.assertAlmostEqual(dup_res["match_rate"], 0.5, places=6)
+
 
 class TestLocalSimulationDrills(unittest.TestCase):
     """端到端运行 6 项离线全真闭环演练并验证无全局状态污染。"""
@@ -107,14 +190,16 @@ class TestLocalSimulationDrills(unittest.TestCase):
         mod = _load_drill_module()
         env_before = dict(os.environ)
         mods_before = {
-            k: sys.modules.get(k) for k in ("MetaTrader5", "fastapi", "pydantic")
+            k: sys.modules.get(k) for k in ("MetaTrader5", "fastapi", "pydantic", "strategy_sdk")
         }
+        guard_time_before = mod.exec_risk_guard.time
 
         report = mod.run_local_simulation_drills()
 
         self.assertEqual(dict(os.environ), env_before)
         for key, prev in mods_before.items():
             self.assertIs(sys.modules.get(key), prev, f"sys.modules[{key!r}] 未恢复")
+        self.assertIs(mod.exec_risk_guard.time, guard_time_before, "exec_risk_guard.time 未恢复")
 
         self.assertTrue(report["all_passed"], f"演练未全通过: {json.dumps(report, ensure_ascii=False)}")
         self.assertEqual(report["summary"]["total"], 6)
@@ -187,6 +272,8 @@ class TestLocalSimulationDrills(unittest.TestCase):
         self.assertGreaterEqual(d6["signal_bars_parity"]["match_rate"], 0.99)
         self.assertTrue(d6["signal_bars_parity"]["passed"])
         self.assertGreaterEqual(d6["backtest_trades_count"], 1)
+        self.assertEqual(d6["out_of_window_trades"], 0)
+        self.assertEqual(d6["bridge_hmac_verified_dispatches"], d6["nonzero_signals"])
         self.assertTrue(d6["trade_entry_parity"]["passed"])
 
 
@@ -226,6 +313,81 @@ class TestDemoLiveSafetyGatesAndCLI(unittest.TestCase):
         self.assertFalse(res["all_passed"])
         self.assertEqual(res["abort_reason"], "DEMO_ACCOUNT_GUARD_FAILED")
         self.assertTrue(all(method == "GET" for method, _ in calls))
+
+    def test_demo_live_default_bridge_url_and_guard_negative_matrix(self) -> None:
+        mod = _load_drill_module()
+        self.assertEqual(mod.DEFAULT_BRIDGE_URL, "http://100.84.210.46:8700")
+
+        base_env = {
+            "BRIDGE_HMAC_SECRET": "r" * 64,
+            "BRIDGE_EXEC_HMAC_SECRET": "e" * 64,
+            "EXEC_AUTH_TOKEN": "t" * 32,
+            "EXEC_ENGINE_URL": "http://127.0.0.1:8704",
+        }
+        # confirm_demo=False 直接拒绝
+        self.assertEqual(mod.run_demo_live_drills(confirm_demo=False, env=base_env)["abort_reason"], "MISSING_CONFIRM_DEMO_1404139")
+        # 缺密钥
+        self.assertEqual(mod.run_demo_live_drills(confirm_demo=True, env={})["abort_reason"], "MISSING_BRIDGE_SECRETS")
+        # 密钥复用
+        reused = {"BRIDGE_HMAC_SECRET": "x" * 64, "BRIDGE_EXEC_HMAC_SECRET": "x" * 64}
+        self.assertEqual(mod.run_demo_live_drills(confirm_demo=True, env=reused)["abort_reason"], "HMAC_SECRET_REUSE_FORBIDDEN")
+
+        # 错误 login / trade_mode=False / 非数字 login 均必须 Fail-Closed 且不抛 ValueError
+        for bad_diag in (
+            {"ok": True, "login": 9999999, "trade_mode": 0},
+            {"ok": True, "login": 1404139, "trade_mode": False},
+            {"ok": True, "login": "invalid", "trade_mode": 0},
+        ):
+            def _bad_http(_m: str, url: str, _h: dict[str, str], _b: bytes | None, d: dict[str, Any] = bad_diag) -> tuple[int, dict[str, Any]]:
+                if url.endswith(":8704/health"):
+                    return 200, {"status": "ok"}
+                if "/diagnose" in url:
+                    return 200, d
+                raise AssertionError(f"预检失败时严禁继续访问: {url}")
+
+            res = mod.run_demo_live_drills(confirm_demo=True, env=base_env, http_call=_bad_http)
+            self.assertFalse(res["all_passed"])
+            self.assertEqual(res["abort_reason"], "DEMO_ACCOUNT_GUARD_FAILED")
+
+    def test_demo_live_exec_channel_readonly_probe_pass_and_fail(self) -> None:
+        mod = _load_drill_module()
+        env = {
+            "BRIDGE_HMAC_SECRET": "r" * 64,
+            "BRIDGE_EXEC_HMAC_SECRET": "e" * 64,
+            "EXEC_ENGINE_URL": "http://127.0.0.1:8704",
+        }
+        seen_urls: list[tuple[str, str, dict[str, str]]] = []
+
+        def _probe_404(method: str, url: str, headers: dict[str, str], _body: bytes | None) -> tuple[int, dict[str, Any]]:
+            seen_urls.append((method, url, headers))
+            if url.endswith(":8704/health"):
+                return 200, {"status": "ok"}
+            if "/diagnose" in url:
+                return 200, {"ok": True, "login": 1404139, "trade_mode": 0, "bridge_state": "Normal"}
+            if url == "http://100.84.210.46:8700/exec/intent/drill_probe_nonexistent":
+                return 404, {"detail": "not found"}
+            raise AssertionError(f"意外 URL: {method} {url}")
+
+        ok_res = mod.run_demo_live_drills(confirm_demo=True, env=env, http_call=_probe_404)
+        self.assertTrue(ok_res["all_passed"])
+        self.assertTrue(ok_res["demo_guard_verified"])
+        self.assertTrue(ok_res["exec_channel_probe_passed"])
+        self.assertEqual(ok_res["exec_probe_status"], 404)
+        self.assertEqual(seen_urls[-1][0], "GET")
+        self.assertIn("X-Exec-Signature", seen_urls[-1][2])
+        self.assertIn("X-Exec-Timestamp", seen_urls[-1][2])
+
+        def _probe_401(method: str, url: str, _h: dict[str, str], _b: bytes | None) -> tuple[int, dict[str, Any]]:
+            if url.endswith(":8704/health"):
+                return 200, {"status": "ok"}
+            if "/diagnose" in url:
+                return 200, {"ok": True, "login": 1404139, "trade_mode": 0, "bridge_state": "Normal"}
+            return 401, {"detail": "bad sig"}
+
+        fail_res = mod.run_demo_live_drills(confirm_demo=True, env=env, http_call=_probe_401)
+        self.assertFalse(fail_res["all_passed"])
+        self.assertFalse(fail_res["exec_channel_probe_passed"])
+        self.assertEqual(fail_res["abort_reason"], "EXEC_CHANNEL_PROBE_FAILED")
 
     def test_demo_live_parity_only_from_json_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

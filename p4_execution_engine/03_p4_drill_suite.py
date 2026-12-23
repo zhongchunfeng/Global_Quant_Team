@@ -21,6 +21,7 @@ import json
 import logging
 import math
 import os
+import re
 import secrets
 import shutil
 import sys
@@ -57,8 +58,9 @@ ALLOWED_DEMO_TRADE_MODE = 0
 PARITY_THRESHOLD = 0.99
 LOT_EPS = 1e-6
 DEFAULT_NUC_URL = "http://172.17.0.1:8704"
-DEFAULT_BRIDGE_URL = "http://100.89.110.27:8702"
+DEFAULT_BRIDGE_URL = "http://100.84.210.46:8700"
 DEFAULT_HTTP_TIMEOUT_SEC = 10.0
+_STRICT_INT_RE = re.compile(r"^-?\d+$")
 
 HttpCallFn = Callable[[str, str, dict[str, str], bytes | None], tuple[int, dict[str, Any]]]
 
@@ -67,61 +69,164 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _extract_direction(row: Mapping[str, Any]) -> int:
-    if "target_direction" in row and row["target_direction"] is not None:
-        return int(row["target_direction"])
-    return int(row.get("direction", 0) or 0)
-
-
-def _extract_lots(row: Mapping[str, Any]) -> float | None:
-    for key in ("target_lots", "lots"):
-        if key in row and row[key] is not None:
-            val = float(row[key])
-            if not math.isfinite(val):
-                raise ValueError(f"手数字段 {key} 含非有限数值: {val}")
-            return val
+def _parse_strict_int(raw: Any) -> int | None:
+    """严格解析整数：明确拒绝 bool、float 与含杂质字符串。"""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        text = raw.strip()
+        if _STRICT_INT_RE.fullmatch(text):
+            return int(text)
     return None
 
 
-def _normalize_row_key(row: Mapping[str, Any]) -> int:
+def _extract_direction_strict(row: Mapping[str, Any]) -> tuple[int | None, str | None]:
+    has_target = "target_direction" in row
+    has_dir = "direction" in row
+    if not has_target and not has_dir:
+        return None, "MISSING_DIRECTION"
+    raw = row.get("target_direction") if has_target else row.get("direction")
+    val = _parse_strict_int(raw)
+    if val is None or val not in (-1, 0, 1):
+        return None, "INVALID_DIRECTION"
+    return val, None
+
+
+def _extract_lots_strict(row: Mapping[str, Any]) -> tuple[bool, float | None, str | None]:
+    has_target = "target_lots" in row
+    has_lots = "lots" in row
+    if not has_target and not has_lots:
+        return False, None, None
+    raw = row.get("target_lots") if has_target else row.get("lots")
+    if isinstance(raw, bool) or raw is None:
+        return True, None, "INVALID_LOTS"
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return True, None, "INVALID_LOTS"
+    if not math.isfinite(val) or val < 0.0:
+        return True, None, "INVALID_LOTS"
+    return True, val, None
+
+
+def _extract_symbol_strict(row: Mapping[str, Any]) -> tuple[bool, str | None, str | None]:
+    if "symbol" not in row:
+        return False, None, None
+    raw = row.get("symbol")
+    if not isinstance(raw, str) or not raw.strip():
+        return True, None, "INVALID_SYMBOL"
+    return True, raw.strip(), None
+
+
+def _normalize_row_key_strict(row: Mapping[str, Any]) -> tuple[int | None, str | None]:
     if "bar_time" not in row or row["bar_time"] is None:
-        raise ValueError("信号/意图记录缺少 bar_time 字段")
+        return None, "INVALID_BAR_TIME"
     raw_ts = row["bar_time"]
-    if isinstance(raw_ts, str) and not raw_ts.strip().lstrip("-").isdigit():
-        parsed = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+    if isinstance(raw_ts, bool):
+        return None, "INVALID_BAR_TIME"
+    if isinstance(raw_ts, int):
+        return raw_ts, None
+    if isinstance(raw_ts, str):
+        text = raw_ts.strip()
+        if not text:
+            return None, "INVALID_BAR_TIME"
+        if _STRICT_INT_RE.fullmatch(text):
+            return int(text), None
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return None, "INVALID_BAR_TIME"
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=timezone.utc)
-        return int(parsed.timestamp())
-    return int(raw_ts)
+        return int(parsed.timestamp()), None
+    return None, "INVALID_BAR_TIME"
 
 
-def _index_parity_rows(rows: list[dict[str, Any]], label: str) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]]]:
-    indexed: dict[int, dict[str, Any]] = {}
+def _index_parity_rows(
+    rows: list[Any],
+    label: str,
+) -> tuple[dict[int, Mapping[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    indexed: dict[int, Mapping[str, Any]] = {}
     duplicates: list[dict[str, Any]] = []
-    for row in rows:
-        bar_ts = _normalize_row_key(row)
+    invalid_rows: list[dict[str, Any]] = []
+    tag = label.upper()
+    for idx, row in enumerate(rows):
+        if not isinstance(row, Mapping):
+            invalid_rows.append({"index": idx, "reason": f"INVALID_{tag}_RECORD_TYPE", "value": repr(row)})
+            continue
+        bar_ts, err = _normalize_row_key_strict(row)
+        if err is not None or bar_ts is None:
+            invalid_rows.append({"index": idx, "reason": f"{tag}_{err}", "value": repr(row.get("bar_time"))})
+            continue
         if bar_ts in indexed:
-            duplicates.append({"bar_time": bar_ts, "reason": f"DUPLICATE_{label.upper()}_BAR_TIME"})
+            duplicates.append({"bar_time": bar_ts, "index": idx, "reason": f"DUPLICATE_{tag}_BAR_TIME"})
+            continue
         indexed[bar_ts] = row
-    return indexed, duplicates
+    return indexed, duplicates, invalid_rows
+
+
+def _compare_single_pair(bar_ts: int, r_row: Mapping[str, Any], l_row: Mapping[str, Any]) -> dict[str, Any] | None:
+    r_has_sym, r_sym, r_sym_err = _extract_symbol_strict(r_row)
+    l_has_sym, l_sym, l_sym_err = _extract_symbol_strict(l_row)
+    if r_sym_err or l_sym_err:
+        return {"bar_time": bar_ts, "reason": r_sym_err or l_sym_err, "replay": r_row.get("symbol"), "live": l_row.get("symbol")}
+    if r_has_sym != l_has_sym:
+        return {"bar_time": bar_ts, "reason": "SYMBOL_MISSING_ONE_SIDE", "replay": r_sym, "live": l_sym}
+    if r_has_sym and r_sym != l_sym:
+        return {"bar_time": bar_ts, "reason": "SYMBOL_MISMATCH", "replay": r_sym, "live": l_sym}
+
+    r_dir, r_dir_err = _extract_direction_strict(r_row)
+    l_dir, l_dir_err = _extract_direction_strict(l_row)
+    if r_dir_err or l_dir_err:
+        return {"bar_time": bar_ts, "reason": r_dir_err or l_dir_err, "replay": r_row, "live": l_row}
+    if r_dir != l_dir:
+        return {"bar_time": bar_ts, "reason": "DIRECTION_MISMATCH", "replay": r_dir, "live": l_dir}
+
+    r_has_lots, r_lots, r_lots_err = _extract_lots_strict(r_row)
+    l_has_lots, l_lots, l_lots_err = _extract_lots_strict(l_row)
+    if r_lots_err or l_lots_err:
+        return {"bar_time": bar_ts, "reason": r_lots_err or l_lots_err, "replay": r_row, "live": l_row}
+    if r_has_lots != l_has_lots:
+        return {"bar_time": bar_ts, "reason": "LOTS_MISSING_ONE_SIDE", "replay": r_lots, "live": l_lots}
+    if r_has_lots and r_lots is not None and l_lots is not None and abs(r_lots - l_lots) > LOT_EPS:
+        return {"bar_time": bar_ts, "reason": "LOTS_MISMATCH", "replay": r_lots, "live": l_lots}
+    return None
 
 
 def compare_replay_vs_live_signals(
     replay_signals: list[dict[str, Any]],
     live_intents: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """逐柱严格对比离线重放信号与执行意图。
+    """逐柱严格对比离线重放信号与执行意图（全链路 Fail-Closed）。
 
     契约:
-    - 空集 Fail-Closed（total==0 时 match_rate=0.0, passed=False）。
-    - 比较键为 bar_time（支持 Unix 秒整数或 ISO8601 字符串），取双方并集防止漏报或多报。
+    - 入参非 list、元素非 Mapping、空集、缺失/非法/bool 伪装字段或单侧缺字段一律 Fail-Closed。
+    - 比较键为 bar_time（严格整数或 ISO8601 字符串）；重复条数计入分母 total 防止 match_rate 虚高。
     - 精确判断 matched / total >= 0.99，避免四舍五入抬高未达标比例。
     """
-    replay_map, replay_dups = _index_parity_rows(replay_signals, "replay")
-    live_map, live_dups = _index_parity_rows(live_intents, "live")
+    if not isinstance(replay_signals, list) or not isinstance(live_intents, list):
+        return {
+            "total": 0,
+            "matched": 0,
+            "match_rate": 0.0,
+            "threshold": PARITY_THRESHOLD,
+            "passed": False,
+            "mismatches": [
+                {
+                    "reason": "INVALID_INPUT_TYPE",
+                    "replay_type": type(replay_signals).__name__,
+                    "live_type": type(live_intents).__name__,
+                }
+            ],
+        }
+
+    replay_map, replay_dups, replay_invalid = _index_parity_rows(replay_signals, "replay")
+    live_map, live_dups, live_invalid = _index_parity_rows(live_intents, "live")
     all_keys = sorted(set(replay_map.keys()) | set(live_map.keys()))
 
-    mismatches: list[dict[str, Any]] = list(replay_dups) + list(live_dups)
+    mismatches: list[dict[str, Any]] = list(replay_invalid) + list(live_invalid) + list(replay_dups) + list(live_dups)
     matched = 0
     for bar_ts in all_keys:
         r_row = replay_map.get(bar_ts)
@@ -136,36 +241,17 @@ def compare_replay_vs_live_signals(
                 }
             )
             continue
-
-        r_sym = str(r_row.get("symbol") or "").strip()
-        l_sym = str(l_row.get("symbol") or "").strip()
-        if r_sym and l_sym and r_sym != l_sym:
-            mismatches.append(
-                {"bar_time": bar_ts, "reason": "SYMBOL_MISMATCH", "replay": r_sym, "live": l_sym}
-            )
+        diff = _compare_single_pair(bar_ts, r_row, l_row)
+        if diff is not None:
+            mismatches.append(diff)
             continue
-
-        r_dir = _extract_direction(r_row)
-        l_dir = _extract_direction(l_row)
-        if r_dir != l_dir:
-            mismatches.append(
-                {"bar_time": bar_ts, "reason": "DIRECTION_MISMATCH", "replay": r_dir, "live": l_dir}
-            )
-            continue
-
-        r_lots = _extract_lots(r_row)
-        l_lots = _extract_lots(l_row)
-        if r_lots is not None and l_lots is not None and abs(r_lots - l_lots) > LOT_EPS:
-            mismatches.append(
-                {"bar_time": bar_ts, "reason": "LOTS_MISMATCH", "replay": r_lots, "live": l_lots}
-            )
-            continue
-
         matched += 1
 
-    total = len(all_keys)
+    dup_count = len(replay_dups) + len(live_dups)
+    invalid_count = len(replay_invalid) + len(live_invalid)
+    total = len(all_keys) + dup_count + invalid_count
     raw_rate = (matched / total) if total > 0 else 0.0
-    passed = (total > 0) and (raw_rate >= PARITY_THRESHOLD) and not replay_dups and not live_dups
+    passed = (total > 0) and (raw_rate >= PARITY_THRESHOLD) and dup_count == 0 and invalid_count == 0
     return {
         "total": total,
         "matched": matched,
@@ -1199,76 +1285,83 @@ def drill_6_signal_parity_ge_99pct() -> dict[str, Any]:
         )
 
     # 3) 真实 ExecutionEngineService.evaluate_and_dispatch + eval_latest_signal.evaluate_latest_signal 逐柱推演
+    # 并通过真实 mt5_bridge.verify_exec_access 跨模块验证写通道 HMAC 签名与四重物理锁死
     strategy_source = P3_TEMPLATE_STRATEGY.read_text(encoding="utf-8")
-    exec_secret = secrets.token_bytes(32)
     fake_pg = _ParityMemoryPG(strategy_source=strategy_source, spec=spec_dict, params=params, risk_history=risk_history)
     dispatched_by_bar: dict[int, dict[str, Any]] = {}
     hmac_valid_count = 0
 
-    def _capture_hk_request(method: str, path_and_query: str, body: bytes) -> tuple[int, dict[str, Any]]:
-        nonlocal hmac_valid_count
-        # 使用真实 build_exec_hmac_headers 自证签名报文格式严格遵循 {ts}.{METHOD}.{path}.{body}
-        headers = nuc_eng.build_exec_hmac_headers(exec_secret, method, path_and_query, body)
-        expected = hmac.new(
-            exec_secret,
-            f"{headers['X-Exec-Timestamp']}.{method.upper()}.{path_and_query}.".encode("utf-8") + body,
-            hashlib.sha256,
-        ).hexdigest()
-        if hmac.compare_digest(expected, headers["X-Exec-Signature"]):
-            hmac_valid_count += 1
-        intent = json.loads(body.decode("utf-8"))
-        dispatched_by_bar[int(intent["bar_time"])] = intent
-        return 200, {"intent_id": intent["intent_id"], "status": "FILLED", "risk_meta": {}}
+    with _sandboxed_bridge() as (bridge, exec_secret_hex, _r, _alerts):
+        exec_secret = exec_secret_hex.encode("utf-8")
 
-    service = nuc_eng.ExecutionEngineService(
-        pg_query=fake_pg.query,
-        gitea_fetcher=lambda _path, _ref: strategy_source,
-        gitea_branch_checker=lambda _commit: True,
-        frm_fetcher=lambda: {**fake_pg.current_l0, "trading_halt_recommended": False},
-        hk_request=_capture_hk_request,
-        sandbox_evaluator=lambda payload: eval_latest_signal.evaluate_latest_signal({**payload, "force_local": True}),
-        hk_snapshot_fetcher=lambda: {"equity": 10000.0, "positions_by_magic": {}},
-        alert_sender=lambda _t, _b: None,
-        exec_hmac_secret=exec_secret,
-    )
-
-    live_all: list[dict[str, Any]] = []
-    for idx in range(warmup, len(bars) - 1):
-        bar_ts = int(bars[idx]["time"])
-        fake_pg.bars = bars[: idx + 1]
-        eligible_rows = [r for r in risk_history if int(r["release_time"]) <= bar_ts]
-        fake_pg.current_l0 = eligible_rows[-1]
-        res = service.evaluate_and_dispatch(
-            {"strategy_id": "xau_parity_drill", "symbol": "XAUUSD-ECN", "timeframe": "H1", "now_ts": bar_ts + 3600}
-        )
-        intent = dispatched_by_bar.get(bar_ts)
-        if intent is not None and res.get("ok"):
-            live_all.append(
-                {
-                    "bar_time": bar_ts,
-                    "symbol": str(intent["symbol"]),
-                    "target_direction": int(intent["target_direction"]),
-                    "target_lots": float(intent["target_lots"]),
-                }
+        def _capture_hk_request(method: str, path_and_query: str, body: bytes) -> tuple[int, dict[str, Any]]:
+            nonlocal hmac_valid_count
+            headers = nuc_eng.build_exec_hmac_headers(exec_secret, method, path_and_query, body)
+            bridge.verify_exec_access(
+                _FakeRequest(body, method=method, path=path_and_query),
+                body,
+                headers["X-Exec-Timestamp"],
+                headers["X-Exec-Signature"],
             )
-        else:
-            live_all.append({"bar_time": bar_ts, "symbol": spec_obj.symbol, "target_direction": 0, "target_lots": 0.0})
+            hmac_valid_count += 1
+            intent = json.loads(body.decode("utf-8"))
+            dispatched_by_bar[int(intent["bar_time"])] = intent
+            return 200, {"intent_id": intent["intent_id"], "status": "FILLED", "risk_meta": {}}
+
+        service = nuc_eng.ExecutionEngineService(
+            pg_query=fake_pg.query,
+            gitea_fetcher=lambda _path, _ref: strategy_source,
+            gitea_branch_checker=lambda _commit: True,
+            frm_fetcher=lambda: {**fake_pg.current_l0, "trading_halt_recommended": False},
+            hk_request=_capture_hk_request,
+            sandbox_evaluator=lambda payload: eval_latest_signal.evaluate_latest_signal({**payload, "force_local": True}),
+            hk_snapshot_fetcher=lambda: {"equity": 10000.0, "positions_by_magic": {}},
+            alert_sender=lambda _t, _b: None,
+            exec_hmac_secret=exec_secret,
+        )
+
+        live_all: list[dict[str, Any]] = []
+        for idx in range(warmup, len(bars) - 1):
+            bar_ts = int(bars[idx]["time"])
+            fake_pg.bars = bars[: idx + 1]
+            eligible_rows = [r for r in risk_history if int(r["release_time"]) <= bar_ts]
+            fake_pg.current_l0 = eligible_rows[-1]
+            res = service.evaluate_and_dispatch(
+                {"strategy_id": "xau_parity_drill", "symbol": "XAUUSD-ECN", "timeframe": "H1", "now_ts": bar_ts + 3600}
+            )
+            intent = dispatched_by_bar.get(bar_ts)
+            if intent is not None and res.get("ok"):
+                live_all.append(
+                    {
+                        "bar_time": bar_ts,
+                        "symbol": str(intent["symbol"]),
+                        "target_direction": int(intent["target_direction"]),
+                        "target_lots": float(intent["target_lots"]),
+                    }
+                )
+            else:
+                live_all.append({"bar_time": bar_ts, "symbol": spec_obj.symbol, "target_direction": 0, "target_lots": 0.0})
 
     all_bars_parity = compare_replay_vs_live_signals(replay_all, live_all)
     replay_nonzero = [r for r in replay_all if r["direction"] != 0]
     live_nonzero = [r for r in live_all if r["target_direction"] != 0]
     signal_bars_parity = compare_replay_vs_live_signals(replay_nonzero, live_nonzero)
 
-    # 校验 engine_core.run_backtest 的真实开仓交易 (entry_time - 3600, direction) 与 :8704 派发意图一致
+    # 校验 engine_core.run_backtest 全部真实开仓交易 (entry_time - 3600, direction)，严禁静默过滤越界交易
     live_by_bar = {r["bar_time"]: r for r in live_all}
     bt_trade_replay = [
         {"bar_time": int(tr["entry_time"]) - 3600, "symbol": spec_obj.symbol, "direction": int(tr["direction"])}
         for tr in bt_trades
-        if int(tr["entry_time"]) - 3600 in live_by_bar
     ]
+    out_of_window_trades = sum(1 for row in bt_trade_replay if row["bar_time"] not in live_by_bar)
     bt_trade_live = [
-        {"bar_time": row["bar_time"], "symbol": spec_obj.symbol, "target_direction": int(live_by_bar[row["bar_time"]]["target_direction"])}
+        {
+            "bar_time": row["bar_time"],
+            "symbol": str(live_by_bar[row["bar_time"]]["symbol"]),
+            "target_direction": int(live_by_bar[row["bar_time"]]["target_direction"]),
+        }
         for row in bt_trade_replay
+        if row["bar_time"] in live_by_bar
     ]
     trade_entry_parity = compare_replay_vs_live_signals(bt_trade_replay, bt_trade_live)
 
@@ -1276,6 +1369,7 @@ def drill_6_signal_parity_ge_99pct() -> dict[str, Any]:
         all_bars_parity["passed"]
         and signal_bars_parity["passed"]
         and trade_entry_parity["passed"]
+        and out_of_window_trades == 0
         and len(bt_trades) >= 1
         and hmac_valid_count == len(live_nonzero)
     )
@@ -1287,8 +1381,9 @@ def drill_6_signal_parity_ge_99pct() -> dict[str, Any]:
             "bars_total": len(bars),
             "evaluated_bars": len(replay_all),
             "nonzero_signals": len(replay_nonzero),
-            "hmac_verified_dispatches": hmac_valid_count,
+            "bridge_hmac_verified_dispatches": hmac_valid_count,
             "backtest_trades_count": len(bt_trades),
+            "out_of_window_trades": out_of_window_trades,
             "all_bars_parity": all_bars_parity,
             "signal_bars_parity": signal_bars_parity,
             "trade_entry_parity": trade_entry_parity,
@@ -1410,7 +1505,7 @@ def run_demo_live_drills(
         }
 
     nuc_url = (cfg.get("EXEC_ENGINE_URL") or DEFAULT_NUC_URL).rstrip("/")
-    bridge_url = (cfg.get("BRIDGE_URL") or DEFAULT_BRIDGE_URL).rstrip("/")
+    bridge_url = (cfg.get("BRIDGE_URL") or cfg.get("HK_BRIDGE_URL") or DEFAULT_BRIDGE_URL).rstrip("/")
     caller = http_call or _default_http_call
 
     nuc_status, nuc_health = caller("GET", f"{nuc_url}/health", {}, None)
@@ -1424,17 +1519,36 @@ def run_demo_live_drills(
         }
 
     diag_status, diag = caller("GET", f"{bridge_url}/diagnose", _build_readonly_bridge_headers(read_secret), None)
-    login = diag.get("login")
-    trade_mode = diag.get("trade_mode")
-    if diag_status != 200 or int(login or -1) != ALLOWED_DEMO_LOGIN or int(trade_mode if trade_mode is not None else -1) != ALLOWED_DEMO_TRADE_MODE:
+    raw_login = diag.get("login")
+    raw_trade_mode = diag.get("trade_mode")
+    parsed_login = _parse_strict_int(raw_login)
+    parsed_mode = _parse_strict_int(raw_trade_mode)
+    if diag_status != 200 or parsed_login != ALLOWED_DEMO_LOGIN or parsed_mode != ALLOWED_DEMO_TRADE_MODE:
         return {
             "mode": "demo-live",
             "timestamp_utc": _utc_now_iso(),
             "all_passed": False,
             "abort_reason": "DEMO_ACCOUNT_GUARD_FAILED",
             "diagnose_status": diag_status,
-            "login": login,
-            "trade_mode": trade_mode,
+            "login": raw_login,
+            "trade_mode": raw_trade_mode,
+        }
+
+    # 非破坏性只读写通道验签探测：GET /exec/intent/drill_probe_nonexistent 走完整四重物理锁死与 HMAC 验签，绝不下单
+    probe_path = "/exec/intent/drill_probe_nonexistent"
+    probe_headers = nuc_eng.build_exec_hmac_headers(exec_secret.encode("utf-8"), "GET", probe_path, b"")
+    probe_status, _probe_resp = caller("GET", f"{bridge_url}{probe_path}", probe_headers, None)
+    if probe_status not in (200, 404):
+        return {
+            "mode": "demo-live",
+            "timestamp_utc": _utc_now_iso(),
+            "all_passed": False,
+            "demo_guard_verified": True,
+            "exec_channel_probe_passed": False,
+            "abort_reason": "EXEC_CHANNEL_PROBE_FAILED",
+            "exec_probe_status": probe_status,
+            "login": ALLOWED_DEMO_LOGIN,
+            "trade_mode": ALLOWED_DEMO_TRADE_MODE,
         }
 
     return {
@@ -1442,10 +1556,12 @@ def run_demo_live_drills(
         "timestamp_utc": _utc_now_iso(),
         "all_passed": True,
         "demo_guard_verified": True,
+        "exec_channel_probe_passed": True,
+        "exec_probe_status": probe_status,
         "login": ALLOWED_DEMO_LOGIN,
         "trade_mode": ALLOWED_DEMO_TRADE_MODE,
         "bridge_state": diag.get("bridge_state"),
-        "note": "已完成 :8704/health 与 :8702/diagnose Demo 双锁核验；未自动发出破坏性强平订单。",
+        "note": "已完成 :8704/health、:8700/diagnose Demo 双锁核验与只读写签名探测；未自动发出破坏性强平订单。",
     }
 
 
