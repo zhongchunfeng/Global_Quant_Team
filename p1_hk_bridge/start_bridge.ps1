@@ -23,6 +23,16 @@ if (-not $env:BRIDGE_HMAC_SECRET) {
     throw "请先在当前会话或系统环境变量中设置 BRIDGE_HMAC_SECRET"
 }
 
+# P4 执行写通道默认强制关闭（Fail-Closed）。仅在完成 Demo 验收后取消注释并注入独立密钥：
+# $env:BRIDGE_EXECUTION_ENABLED = "true"
+# $env:BRIDGE_EXEC_HMAC_SECRET = "<独立64位hex写签名密钥，严禁复用BRIDGE_HMAC_SECRET>"
+# $env:BRIDGE_ALLOWED_LOGIN = "1404139"
+# $env:BRIDGE_EXEC_ALLOWED_IPS = $NucTailscaleIp
+# $env:BRIDGE_EXEC_DB_PATH = "C:\Quant\p1_hk_bridge\logs\bridge_exec.db"
+# $env:L3_SL_GUARD_TIMEOUT_SEC = "3.0"
+$execStatus = if ($env:BRIDGE_EXECUTION_ENABLED -eq "true") { "ENABLED (DEMO LOCKED)" } else { "DISABLED (READ-ONLY)" }
+Write-Host "[info] P4 执行写通道状态: $execStatus"
+
 $RuleName = "Allow-NUC-Tailscale-MT5-Bridge-$Port"
 $existing = Get-NetFirewallRule -DisplayName $RuleName -ErrorAction SilentlyContinue
 if (-not $existing) {
