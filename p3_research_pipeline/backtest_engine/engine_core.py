@@ -24,7 +24,7 @@ import json
 import math
 import statistics
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from strategy_sdk import Bar, BaseStrategy, GlobalRiskState, Signal, SymbolSpec
@@ -201,6 +201,153 @@ def _calc_lots(equity: float, risk_fraction: float, sl_points: float, spec: Symb
     return lots
 
 
+def compute_rollover_multipliers(
+    prev_ts: int,
+    cur_ts: int,
+    rollover_hour_utc: int = 21,
+    rollover3days: int = 3,
+) -> tuple[int, int]:
+    """统计 (prev_ts, cur_ts] 内跨过的工作日日切晚数与掉期倍数总和。
+
+    跳过周六与周日；MT5 星期口径为 0=Sun..6=Sat，命中 rollover3days 计 3 倍。
+    """
+    if not (0 <= rollover_hour_utc <= 23):
+        raise ValueError(f"非法的 rollover_hour_utc: {rollover_hour_utc}")
+    if cur_ts <= prev_ts:
+        return 0, 0
+
+    prev_dt = datetime.fromtimestamp(prev_ts, tz=timezone.utc)
+    cur_dt = datetime.fromtimestamp(cur_ts, tz=timezone.utc)
+    boundary = prev_dt.replace(hour=rollover_hour_utc, minute=0, second=0, microsecond=0)
+    if boundary <= prev_dt:
+        boundary += timedelta(days=1)
+
+    nights = 0
+    mult_sum = 0
+    while boundary <= cur_dt:
+        py_dow = boundary.weekday()
+        if py_dow < 5:
+            nights += 1
+            mt5_dow = (py_dow + 1) % 7
+            mult_sum += 3 if mt5_dow == rollover3days else 1
+        boundary += timedelta(days=1)
+    return nights, mult_sum
+
+
+def calc_swap_usd(
+    direction: int,
+    lots: float,
+    bar_open: float,
+    spec: SymbolSpec,
+    multiplier: int,
+) -> tuple[float, bool]:
+    """计算持仓跨日切获得的掉期美元损益（负数为扣费，正数为赚息）。
+
+    返回 (swap_usd, unknown_mode_fallback)。未知 swap_mode 强制 Fail-Closed 惩罚。
+    """
+    if multiplier <= 0 or lots <= 0 or direction not in (-1, 1):
+        return 0.0, False
+    mode = int(spec.swap_mode)
+    if mode == 0:
+        return 0.0, False
+
+    swap_rate = float(spec.swap_long if direction == 1 else spec.swap_short)
+    val_per_point = (
+        (spec.point / spec.trade_tick_size) * spec.trade_tick_value
+        if spec.trade_tick_size > 0
+        else 0.0
+    )
+    if mode == 1:
+        return swap_rate * val_per_point * lots * multiplier, False
+    if mode == 2:
+        return swap_rate * lots * multiplier, False
+    if mode in (5, 6):
+        # 通过每点美元价值反推合约名义美元价值，兼容非 USD 报价货币
+        if spec.point > 0 and val_per_point > 0:
+            notional_usd = bar_open * (val_per_point / spec.point) * lots
+        else:
+            notional_usd = bar_open * spec.trade_contract_size * lots
+        return notional_usd * (swap_rate / 100.0) * (multiplier / 360.0), False
+
+    # 未知模式一律按保守负向惩罚处理，禁止白赚未建模的掉期利息
+    unit_penalty = max(abs(swap_rate) * max(val_per_point, 1.0), 1.0)
+    return -unit_penalty * lots * multiplier, True
+
+
+def is_gap_bar(
+    prev_bar: Bar,
+    cur_bar: Bar,
+    expected_interval_sec: int,
+    spec: SymbolSpec,
+) -> bool:
+    """判定相邻 K 线是否出现休市时间缺口或显著开盘价格跳空。"""
+    interval = max(int(expected_interval_sec), 1)
+    time_gap = (cur_bar.time - prev_bar.time) >= max(4 * interval, 12 * 3600)
+    price_threshold = max(3.0 * cur_bar.spread * spec.point, 0.003 * abs(prev_bar.close))
+    price_gap = abs(cur_bar.open - prev_bar.close) > price_threshold
+    return time_gap or price_gap
+
+
+def _estimate_expected_interval_sec(bars: list[Bar]) -> int:
+    diffs = [bars[i].time - bars[i - 1].time for i in range(1, len(bars)) if bars[i].time > bars[i - 1].time]
+    if not diffs:
+        return 3600
+    return max(int(statistics.median(diffs)), 1)
+
+
+def _check_gap_stop_loss(
+    pos: dict[str, Any],
+    prev_bar: Bar | None,
+    bar: Bar,
+    expected_interval_sec: int,
+    spec: SymbolSpec,
+) -> tuple[float, str, float] | None:
+    """检查隔夜老仓是否在开盘瞬间跳空击穿 SL（优先于 signal_exit / reverse 撮合）。"""
+    if prev_bar is None or pos["entry_time"] >= bar.time:
+        return None
+    if not is_gap_bar(prev_bar, bar, expected_interval_sec, spec):
+        return None
+    direction = pos["direction"]
+    sl = pos["sl"]
+    if (direction == 1 and bar.open <= sl) or (direction == -1 and bar.open >= sl):
+        return bar.open, "stop_loss_gap", 2.0
+    return None
+
+
+def _check_exit_trigger(
+    pos: dict[str, Any],
+    prev_bar: Bar | None,
+    bar: Bar,
+    expected_interval_sec: int,
+    spec: SymbolSpec,
+) -> tuple[float, str, float] | None:
+    """检查开盘跳空穿仓与盘中 SL/TP，返回 (exit_price_raw, reason, slippage_multiplier)。"""
+    direction = pos["direction"]
+    sl = pos["sl"]
+    tp = pos["tp"]
+
+    # 直接以 entry_time < bar.time 区分隔夜老仓与当根新仓，彻底杜绝状态标志陈旧误判
+    gap_sl = _check_gap_stop_loss(pos, prev_bar, bar, expected_interval_sec, spec)
+    if gap_sl is not None:
+        return gap_sl
+    if prev_bar is not None and pos["entry_time"] < bar.time and is_gap_bar(prev_bar, bar, expected_interval_sec, spec):
+        if tp > 0 and ((direction == 1 and bar.open >= tp) or (direction == -1 and bar.open <= tp)):
+            return bar.open, "take_profit_gap", 1.0
+
+    # 盘中保守撮合：先止损后止盈
+    if direction == 1:
+        if bar.low <= sl:
+            return sl, "stop_loss", 1.0
+        if tp > 0 and bar.high >= tp:
+            return tp, "take_profit", 1.0
+        return None
+    if bar.high >= sl:
+        return sl, "stop_loss", 1.0
+    if tp > 0 and bar.low <= tp:
+        return tp, "take_profit", 1.0
+    return None
+
+
 def run_backtest(payload: dict[str, Any]) -> dict[str, Any]:
     spec_dict = dict(payload["spec"])
     spec_dict.setdefault("asset_class", "METAL")
@@ -210,6 +357,8 @@ def run_backtest(payload: dict[str, Any]) -> dict[str, Any]:
     initial_equity = float(payload.get("initial_equity", 10000.0))
     n_trials = int(payload.get("n_trials", 1))
     min_trades = int(payload.get("min_trades", 15))
+    rollover_hour_utc = int(payload.get("rollover_hour_utc", 21))
+    include_trades = bool(payload.get("include_trades", False))
     l0_mode = str(payload.get("l0_risk_gate_mode", "off") or "off").strip().lower()
     if l0_mode not in VALID_L0_MODES:
         raise ValueError(f"非法的 l0_risk_gate_mode: {l0_mode}")
@@ -221,6 +370,7 @@ def run_backtest(payload: dict[str, Any]) -> dict[str, Any]:
     if len(bars) < 30:
         raise ValueError(f"K 线样本过少 ({len(bars)} 根)，至少需要 30 根")
 
+    expected_interval_sec = _estimate_expected_interval_sec(bars)
     val_per_point_per_lot = (spec.point / spec.trade_tick_size) * spec.trade_tick_value
     slippage_price = spec.default_slippage_points * spec.point
 
@@ -228,7 +378,13 @@ def run_backtest(payload: dict[str, Any]) -> dict[str, Any]:
     peak_equity = initial_equity
     max_drawdown_pct = 0.0
     gross_pnl_total = 0.0
+    spread_slippage_cost_total = 0.0
+    gap_slippage_cost_total = 0.0
+    swap_net_total_usd = 0.0
     cost_total_usd = 0.0
+    rollover_nights = 0
+    gap_stop_count = 0
+    swap_warnings: list[str] = []
     rejected_signals = 0
     l0_filtered_signals = 0
     bars_with_risk = 0
@@ -241,38 +397,56 @@ def run_backtest(payload: dict[str, Any]) -> dict[str, Any]:
     daily_regime: dict[str, str] = {}
     regime_bar_counts: dict[str, int] = {k: 0 for k in ("NORMAL", "FRAGILE", "STRESS", "CRISIS", "UNKNOWN")}
 
-    def close_position(exit_price_raw: float, exit_time: int, reason: str, spread_pts: int) -> None:
-        nonlocal pos, equity, gross_pnl_total, cost_total_usd
+    def close_position(
+        exit_price_raw: float,
+        exit_time: int,
+        reason: str,
+        spread_pts: int,
+        slippage_multiplier: float = 1.0,
+    ) -> None:
+        nonlocal pos, equity, gross_pnl_total, spread_slippage_cost_total
+        nonlocal gap_slippage_cost_total, swap_net_total_usd, cost_total_usd
         if pos is None:
             return
         d = pos["direction"]
         lots = pos["lots"]
         half_spread = 0.5 * spread_pts * spec.point
+        slip_mult = max(float(slippage_multiplier), 1.0)
+        exit_slip = slippage_price * slip_mult
         # 多头平仓卖在 Bid 侧且扣滑点；空头平仓买在 Ask 侧且扣滑点
         if d == 1:
-            exec_exit = exit_price_raw - half_spread - slippage_price
+            exec_exit = exit_price_raw - half_spread - exit_slip
             raw_diff = exit_price_raw - pos["entry_mid"]
         else:
-            exec_exit = exit_price_raw + half_spread + slippage_price
+            exec_exit = exit_price_raw + half_spread + exit_slip
             raw_diff = pos["entry_mid"] - exit_price_raw
 
-        gross_points = raw_diff / spec.point
-        gross_usd = gross_points * val_per_point_per_lot * lots
-        net_points = ((exec_exit - pos["entry_exec"]) * d) / spec.point
-        net_usd = net_points * val_per_point_per_lot * lots
-        cost_usd = gross_usd - net_usd
+        gross_usd = (raw_diff / spec.point) * val_per_point_per_lot * lots
+        price_net_usd = (((exec_exit - pos["entry_exec"]) * d) / spec.point) * val_per_point_per_lot * lots
+        price_cost_usd = gross_usd - price_net_usd
+        extra_gap_slip_usd = (((slip_mult - 1.0) * slippage_price) / spec.point) * val_per_point_per_lot * lots
+        spread_slip_usd = price_cost_usd - extra_gap_slip_usd
+        trade_swap_usd = float(pos.get("swap_accrued_usd", 0.0))
+        net_usd = price_net_usd + trade_swap_usd
+        cost_usd = price_cost_usd - trade_swap_usd
 
         equity += net_usd
         gross_pnl_total += gross_usd
+        spread_slippage_cost_total += spread_slip_usd
+        gap_slippage_cost_total += extra_gap_slip_usd
+        swap_net_total_usd += trade_swap_usd
         cost_total_usd += cost_usd
         trades.append({
             "entry_time": pos["entry_time"],
             "exit_time": exit_time,
             "direction": d,
             "lots": lots,
+            "exit_price_raw": round(exit_price_raw, max(spec.digits, 4)),
             "gross_usd": round(gross_usd, 2),
             "net_usd": round(net_usd, 2),
             "cost_usd": round(cost_usd, 2),
+            "swap_usd": round(trade_swap_usd, 2) + 0.0,
+            "gap_slippage_usd": round(extra_gap_slip_usd, 2) + 0.0,
             "reason": reason,
             "entry_regime": pos.get("entry_regime", "UNKNOWN"),
         })
@@ -288,6 +462,35 @@ def run_backtest(payload: dict[str, Any]) -> dict[str, Any]:
         regime_bar_counts[cur_regime] = regime_bar_counts.get(cur_regime, 0) + 1
         if cur_risk is not None:
             bars_with_risk += 1
+
+        prev_bar = bars[idx - 1] if idx > 0 else None
+
+        # 0.5 开盘后、任何平仓或盘中止损前先结算跨越日切点的隔夜 Swap
+        if pos is not None and prev_bar is not None:
+            nights, mult_sum = compute_rollover_multipliers(
+                prev_bar.time,
+                bar.time,
+                rollover_hour_utc=rollover_hour_utc,
+                rollover3days=spec.swap_rollover3days,
+            )
+            if mult_sum > 0:
+                swap_usd, unknown_fb = calc_swap_usd(
+                    pos["direction"], pos["lots"], bar.open, spec, mult_sum
+                )
+                pos["swap_accrued_usd"] += swap_usd
+                rollover_nights += nights
+                if unknown_fb:
+                    warn_msg = f"未知 swap_mode={spec.swap_mode}，已启用 Fail-Closed 保守惩罚计息"
+                    if warn_msg not in swap_warnings:
+                        swap_warnings.append(warn_msg)
+
+        # 0.6 开盘跳空穿仓 SL 抢占优先于待执行 signal_exit / reverse 信号
+        if pos is not None:
+            gap_sl = _check_gap_stop_loss(pos, prev_bar, bar, expected_interval_sec, spec)
+            if gap_sl is not None:
+                exit_raw, exit_reason, slip_mult = gap_sl
+                gap_stop_count += 1
+                close_position(exit_raw, bar.time, exit_reason, bar.spread, slippage_multiplier=slip_mult)
 
         # 1. T+1 开盘撮合上一根收盘后产生的信号
         if pending_signal is not None:
@@ -329,26 +532,23 @@ def run_backtest(payload: dict[str, Any]) -> dict[str, Any]:
                                 "sl": sl_price,
                                 "tp": tp_price,
                                 "entry_regime": cur_regime,
+                                "swap_accrued_usd": 0.0,
                             }
 
-        # 2. 盘中 SL / TP 保守检查（先止损后止盈）
+        # 2. 跳空穿仓 TP 与盘中 SL / TP 保守检查（先止损后止盈；内部严格校验 entry_time < bar.time）
         if pos is not None:
-            if pos["direction"] == 1:
-                if bar.low <= pos["sl"]:
-                    close_position(pos["sl"], bar.time, "stop_loss", bar.spread)
-                elif pos["tp"] > 0 and bar.high >= pos["tp"]:
-                    close_position(pos["tp"], bar.time, "take_profit", bar.spread)
-            else:
-                if bar.high >= pos["sl"]:
-                    close_position(pos["sl"], bar.time, "stop_loss", bar.spread)
-                elif pos["tp"] > 0 and bar.low <= pos["tp"]:
-                    close_position(pos["tp"], bar.time, "take_profit", bar.spread)
+            trigger = _check_exit_trigger(pos, prev_bar, bar, expected_interval_sec, spec)
+            if trigger is not None:
+                exit_raw, exit_reason, slip_mult = trigger
+                if exit_reason == "stop_loss_gap":
+                    gap_stop_count += 1
+                close_position(exit_raw, bar.time, exit_reason, bar.spread, slippage_multiplier=slip_mult)
 
-        # 3. 更新日终净值曲线（含浮动盈亏）与最大回撤
+        # 3. 更新日终净值曲线（含浮动盈亏与累计未结 Swap）与最大回撤
         mtm_equity = equity
         if pos is not None:
             unrealized_pts = ((bar.close - pos["entry_exec"]) * pos["direction"]) / spec.point
-            mtm_equity += unrealized_pts * val_per_point_per_lot * pos["lots"]
+            mtm_equity += unrealized_pts * val_per_point_per_lot * pos["lots"] + pos["swap_accrued_usd"]
         peak_equity = max(peak_equity, mtm_equity)
         if peak_equity > 0:
             dd_pct = ((peak_equity - mtm_equity) / peak_equity) * 100.0
@@ -420,10 +620,11 @@ def run_backtest(payload: dict[str, Any]) -> dict[str, Any]:
     win_rate = (wins / trades_count) if trades_count > 0 else 0.0
     net_profit = equity - initial_equity
     net_return_pct = (net_profit / initial_equity) * 100.0
+    swap_cost_usd = -swap_net_total_usd
     cost_drag_ratio = (cost_total_usd / gross_pnl_total) if gross_pnl_total > 0 else None
     risk_coverage_pct = round((bars_with_risk / len(bars)) * 100.0, 2) if bars else 0.0
 
-    return {
+    result: dict[str, Any] = {
         "symbol": spec.symbol,
         "asset_class": spec.asset_class,
         "l0_risk_gate_mode": l0_mode,
@@ -437,8 +638,14 @@ def run_backtest(payload: dict[str, Any]) -> dict[str, Any]:
         "net_profit": round(net_profit, 2),
         "net_return_pct": round(net_return_pct, 2),
         "gross_profit": round(gross_pnl_total, 2),
-        "total_cost_usd": round(cost_total_usd, 2),
+        "spread_slippage_cost_usd": round(spread_slippage_cost_total, 2) + 0.0,
+        "swap_cost_usd": round(swap_cost_usd, 2) + 0.0,
+        "gap_slippage_cost_usd": round(gap_slippage_cost_total, 2) + 0.0,
+        "total_cost_usd": round(cost_total_usd, 2) + 0.0,
         "cost_drag_ratio": round(cost_drag_ratio, 4) if cost_drag_ratio is not None else None,
+        "rollover_nights": rollover_nights,
+        "gap_stop_count": gap_stop_count,
+        "swap_warnings": swap_warnings,
         "max_drawdown_pct": round(max_drawdown_pct, 2),
         "sharpe_annual": round(sharpe_annual, 3),
         "deflated_sharpe_prob": _compute_dsr(sharpe_daily, daily_rets, n_trials),
@@ -448,6 +655,9 @@ def run_backtest(payload: dict[str, Any]) -> dict[str, Any]:
         "min_trades_met": trades_count >= min_trades,
         "regime_breakdown": regime_breakdown,
     }
+    if include_trades:
+        result["trades"] = trades
+    return result
 
 
 def main() -> None:

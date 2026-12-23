@@ -1164,3 +1164,45 @@ dialog.native-dialog::backdrop {
 @media (max-width: 720px) {
   .frm-kpi-grid-8 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+/* ---- P4 执行与对账监控 (纯只读面板，container-type 响应式滚动表) ---- */
+.p4-exec-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.p4-kpi-grid {
+  margin-top: 2px;
+}
+.p4-tables-stack {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.p4-table-title {
+  margin: 0 0 6px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+}
+.p4-table-wrap {
+  overflow: auto;
+  max-inline-size: 100%;
+  max-block-size: min(320px, 60vh);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  container-type: inline-size;
+}
+.p4-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+}
+.p4-table thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+}
+@media (max-width: 1120px) {
+  .p4-tables-stack { grid-template-columns: 1fr; }
+}

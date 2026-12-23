@@ -1,6 +1,6 @@
 # P4 Implementation Plan 与任务拆解（Demo 受控下单 + L1/L2/L3 硬风控 + WF-03/WF-08 + 回测成本补齐）
 
-> **状态**：📝 **草案待审核（Draft for CIO Review）** — 遵循“构思方案 → 提请审核 → 分解执行”，未获人类 CIO 明确批准前不进入编码与实机部署。
+> **状态**：✅ **已获人类 CIO 审批定稿（Approved · 2026-12-23）** — 4 项核心工程边界均按推荐默认拍板通过，已转入独立分支 `feat/p4-execution-engine` 细粒度 TDD 计划实施阶段（详单见 [2026-12-23-p4-execution-engine.md](../docs/superpowers/plans/2026-12-23-p4-execution-engine.md)）。
 > **前置基线**：P0–P3.7 已合龙至本地 `main`，HK 只读执行桥（`:8700`）、NUC 签名中继（`:8701`）、OOS 确定性回测引擎（`:8702`）、P3.6 L0 全球宏观风险引擎 Global FRM V2（`:8703`）、AAIA 黑匣子与 P3.7 动态标的物选择模块（`WF-11`）已就位。
 > **阶段目标**：
 > 1. **先修尺子**：在确定性回测引擎（`engine_core.py` / `strategy_sdk.py`）补齐 **Swap 隔夜掉期（含三倍掉期日）** 与 **隔夜/周末跳空穿仓滑点** 成本建模，直接清偿 P3 投委会（`risk`）指出的回测失真债；
@@ -24,7 +24,7 @@
 
 **P4 采用读写物理分权架构**：
 - **只读面不变**：`:8701`（`quant-bridge-relay.service`）继续只放行只读与重连白名单，绝不触碰任何交易指令；
-- **执行写面独立**：新增 NUC 宿主机受控服务 **`quant-execution-engine.service`（`172.17.0.1:8704`，避让已由 Global FRM V2 实机占用的 `:8703`）**，独占 `EXEC_AUTH_TOKEN`（内网调用鉴权）与独立 HK 写签名密钥 `BRIDGE_EXEC_HMAC_SECRET`；
+- **执行写面独立**：新增 NUC 宿主机受控服务 **`quant-exec.service`（`172.17.0.1:8704`，避让已由 Global FRM V2 实机占用的 `:8703`）**，独占 `EXEC_AUTH_TOKEN`（内网调用鉴权）与独立 HK 写签名密钥 `BRIDGE_EXEC_HMAC_SECRET`；
 - **L0 全球风险前置联防**：`:8704` 在计算目标手数前强制读取 P3.6 Global FRM (`172.17.0.1:8703/api/v1/quant-team/risk-gate`，超时降级读 PG16 `global_risk_regime_history` 最新行），按对应资产桶乘数缩放仓位；当 `CRISIS` 触发全局停机时仅放行 `reduce_only` 平仓意图；
 - **HK 端双密钥校验**：`mt5_bridge.py` 对只读路由验证 `BRIDGE_HMAC_SECRET`，对 `/exec/*` 写路由强制校验独立请求头 `X-Exec-Timestamp` + `X-Exec-Signature`（`BRIDGE_EXEC_HMAC_SECRET`，±60s 防重放）+ 来源 IP 白名单（`100.75.93.73`）。
 
@@ -37,7 +37,7 @@ flowchart TB
         WF03["WF-03<br/>确定性信号执行流水线"]
         WF08["WF-08<br/>5min 三向对账 / TCA / Kill Switch"]
         SBX["断网只读 Docker 沙箱<br/>(复用 P3 strategy_sdk)"]
-        EXEC["quant-execution-engine :8704<br/>同源信号评估 + L0/L2 组合风控<br/>+ 确定性 intent_id + 写签名"]
+        EXEC["quant-exec :8704<br/>同源信号评估 + L0/L2 组合风控<br/>+ 确定性 intent_id + 写签名"]
         CLI["02_kill_switch_cli.py<br/>人类 CIO 紧急熔断/解锁 CLI"]
     end
 
@@ -275,15 +275,15 @@ NUC 不下达“再买 0.02 手”这种有状态易重单的增量指令，而�
 
 ---
 
-## 六、待人类 CIO 审核拍板的关键决策项（Review Checklist）
+## 六、人类 CIO 最终拍板决议（Approved · 2026-12-23）
 
-以下 4 项工程边界已在方案中给出**推荐默认方案**，请审核确认或提出修改意见：
+以下 4 项工程边界已获人类 CIO 全部按推荐方案拍板锁定，并补充 3 项代码核验衔接项：
 
-1. **执行通道隔离（读写分权）**：
-   - **推荐**：新增独立 NUC 宿主机服务 `quant-execution-engine.service`（`172.17.0.1:8704`，避让 Global FRM `:8703`）+ 独立写签名密钥 `BRIDGE_EXEC_HMAC_SECRET`，不把下单权混入只读中继 `:8701`。
-2. **L2 组合最大回撤 -6.0% 触发时的默认动作**：
-   - **推荐**：默认执行 **`freeze_only`（立即撤销挂单 + 禁止一切开新仓 + 保留现有带 L3 止损的持仓由人工/既定止损处理 + 飞书 P0 触发 G9 复盘）**；仅当人工显式执行 Kill Switch `flatten_and_freeze` 时才一键市价全平（避免极端点差瞬间市价全平造成二次踩踏）。
-3. **HK 端 `margin_level < 150%` 强减策略**：
-   - **推荐**：在 Demo 阶段启用自动按流动性优先强减 50% 仓位并直连飞书告警，演练验证生效机制。
-4. **P4 首批放行进入 `G5` Demo 模拟盘的策略范围**：
-   - **推荐**：在 Task 1 补齐 Swap/跳空成本后，先对基线策略重跑一遍 `G2 → G3 → G4` 拿到真实含 Swap/跳空指标，经你通过 `02_record_cio_signoff.py --promote-g5` 明确签字后，先放行 **1 个 `XAUUSD-ECN H1` 策略**（后续可扩展至 `NAS100.` 及 P3.7 新准入品种）连续跑 1~2 周收集真实滑点与掉期 TCA 数据。
+1. **执行通道隔离（读写分权）**：✅ **已定稿** — 新增独立 NUC 宿主机服务 `quant-exec.service`（`172.17.0.1:8704`，避让 Global FRM `:8703`）+ 独立写签名密钥 `BRIDGE_EXEC_HMAC_SECRET`，与只读中继 `:8701` 物理拆离。
+2. **L2 组合最大回撤 -6.0% 触发时的默认动作**：✅ **已定稿** — 默认执行 **`freeze_only`**（撤挂单 + 禁开新仓 + 保留带 L3 止损的现有持仓 + 飞书 P0 触发 G9 复盘）；仅当人工显式触发 Kill Switch `flatten_and_freeze` 时才一键市价全平。
+3. **HK 端 `margin_level < 150%` 强减策略**：✅ **已定稿** — 启用自动按流动性优先强减 50% 仓位 + 2s 重测 + 锁定防新开 + HK 直连飞书 P0 告警。
+4. **P4 首批放行进入 `G5` Demo 模拟盘的策略范围**：✅ **已定稿** — Task 1 补齐 Swap/跳空后重跑基线 `G2 → G3 → G4`，经 `02_record_cio_signoff.py --promote-g5` 明确签字后，先放行 **1 个 `XAUUSD-ECN H1` 策略**连续运行 1~2 周收集真实滑点与掉期 TCA 数据。
+5. **现行代码核验衔接补丁（自动并入 Task 2 / Task 3 / Task 4）**：
+   - `symbol_microstructure` 滚动保鲜：`:8704/exec/sync-risk-context` 定期按近 30 日 M15 `market_bars` 刷新点差基线，空基线品种退化到保守点差硬上限；
+   - `exec_intent.status` CHECK 约束平滑迁移：`01_init_p4_tables.sql` 先幂等替换 P0 原 5 状态约束，扩展为 8 状态；
+   - `scripts/sync_to_nuc.sh` 纳入 `p4_execution_engine` 目录同步。

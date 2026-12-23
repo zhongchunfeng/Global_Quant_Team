@@ -33,7 +33,11 @@ decision_dossiers/
 task_logs/
 *.sqlite
 *.sqlite3
+*.sqlite-wal
+*.sqlite-shm
 *.db
+*.db-wal
+*.db-shm
 
 # Superpowers temporary scratch workspace
 .superpowers/

@@ -148,7 +148,7 @@
     const showWb = viewName !== "overview" && viewName !== "hermes";
     $("workbench-section").classList.toggle("hidden", !showWb);
 
-    if (viewName === "overview") { loadOverview(); loadL0Summary(); }
+    if (viewName === "overview") { loadOverview(); loadL0Summary(); loadExecutionSummary(); }
     if (viewName === "global-risk") {
       if (window.RiskControlModule) window.RiskControlModule.refresh(false);
     }
@@ -665,10 +665,14 @@
       loadHermesHealth();
       loadOverview();
       loadL0Summary();
+      loadExecutionSummary();
       loadN8nStatus();
       loadArchives();
     });
-    $("btn-refresh-overview").addEventListener("click", loadOverview);
+    $("btn-refresh-overview").addEventListener("click", () => {
+      loadOverview();
+      loadExecutionSummary();
+    });
     $("overview-date").addEventListener("change", loadOverview);
     $("btn-probe-hermes").addEventListener("click", loadHermesHealth);
     $("btn-refresh-n8n").addEventListener("click", loadN8nStatus);
@@ -973,8 +977,202 @@
     }
   }
 
+  /* ---- P4 执行与对账监控（纯只读 + 严格 textContent 渲染防 XSS） ---- */
+  function _p4TextCell(text, cls) {
+    const td = document.createElement("td");
+    if (cls) td.className = cls;
+    td.textContent = text == null || text === "" ? "--" : String(text);
+    return td;
+  }
+
+  function _p4EmptyRow(tbodyId, colSpan, message) {
+    const tbody = $(tbodyId);
+    if (!tbody) return;
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = colSpan;
+    td.className = "card-sub";
+    td.textContent = message;
+    tr.appendChild(td);
+    tbody.replaceChildren(tr);
+  }
+
+  function _p4ShortTs(ts) {
+    if (!ts) return "--";
+    return String(ts).replace("T", " ").slice(0, 19);
+  }
+
+  function _p4FmtNum(val, digits = 2) {
+    if (val == null || Number.isNaN(Number(val))) return "--";
+    return Number(val).toFixed(digits);
+  }
+
+  async function loadExecutionSummary() {
+    const badge = $("p4-exec-badge");
+    const notice = $("p4-exec-notice");
+    try {
+      const data = await apiFetch("/api/execution/summary?limit=30");
+      const ready = Boolean(data && data.p4_ready);
+      if (!ready) {
+        if (badge) {
+          badge.className = "badge amber";
+          badge.textContent = "只读 · 未迁移";
+        }
+        if (notice) {
+          notice.classList.remove("hidden");
+          notice.textContent = data && data.error
+            ? `P4 监控只读降级：${data.error}`
+            : "P4 数据库表尚未迁移，当前以只读降级模式运行（不影响其他总览功能）。";
+        }
+        $("p4-port-status").textContent = "未就绪";
+        $("p4-port-status-badge").className = "badge amber";
+        $("p4-port-status-badge").textContent = "PENDING";
+        $("p4-port-foot").textContent = "待执行 P4 DDL";
+        $("p4-avg-slip").textContent = "--";
+        $("p4-deal-count-foot").textContent = "成交笔数 0";
+        $("p4-total-swap").textContent = "--";
+        $("p4-tca-cost-foot").textContent = "佣金 -- · 净盈亏 --";
+        $("p4-rec-drift").textContent = "--";
+        $("p4-rec-badge").className = "badge";
+        $("p4-rec-foot").textContent = "裸奔 SL -- · 孤儿单 --";
+        _p4EmptyRow("p4-risk-tbody", 6, "P4 表未迁移，暂无风控状态。");
+        _p4EmptyRow("p4-intents-tbody", 7, "P4 表未迁移，暂无执行意图。");
+        _p4EmptyRow("p4-deals-tbody", 8, "P4 表未迁移，暂无成交 TCA。");
+        _p4EmptyRow("p4-reconciles-tbody", 6, "P4 表未迁移，暂无对账记录。");
+        return;
+      }
+
+      if (notice) {
+        notice.classList.add("hidden");
+        notice.textContent = "";
+      }
+
+      const risks = Array.isArray(data.portfolio_risk_states) ? data.portfolio_risk_states : [];
+      const intents = Array.isArray(data.recent_intents) ? data.recent_intents : [];
+      const deals = Array.isArray(data.recent_deals) ? data.recent_deals : [];
+      const reconciles = Array.isArray(data.recent_reconciles) ? data.recent_reconciles : [];
+      const tca = data.tca_summary || {};
+
+      const portRow = risks.find((r) => r.scope_key === "PORTFOLIO") || risks[0] || null;
+      const portStatus = portRow ? String(portRow.status || "UNKNOWN") : "EMPTY";
+      const portCls = portStatus === "ACTIVE" ? "green" : (portStatus === "FROZEN" ? "red" : "amber");
+      $("p4-port-status").textContent = portStatus;
+      $("p4-port-status-badge").className = `badge ${portCls}`;
+      $("p4-port-status-badge").textContent = portRow ? String(portRow.scope_key) : "NO DATA";
+      $("p4-port-foot").textContent = portRow
+        ? `DD ${_p4FmtNum(portRow.current_dd_pct, 2)}% · ${String(portRow.reason || "正常")}`
+        : "暂无 PORTFOLIO 风控记录";
+
+      const slipVal = tca.avg_slippage_points;
+      $("p4-avg-slip").textContent = slipVal == null ? "--" : `${_p4FmtNum(slipVal, 2)} pts`;
+      $("p4-deal-count-foot").textContent = `统计笔数 ${Number(tca.deal_count || 0)}`;
+      $("p4-total-swap").textContent = _p4FmtNum(tca.total_swap, 2);
+      $("p4-tca-cost-foot").textContent = `佣金 ${_p4FmtNum(tca.total_commission, 2)} · 盈亏 ${_p4FmtNum(tca.total_profit, 2)}`;
+
+      const latestRec = reconciles[0] || null;
+      const driftCount = latestRec ? Number(latestRec.drift_count || 0) : null;
+      const nakedCount = latestRec ? Number(latestRec.naked_sl_count || 0) : null;
+      const orphanCount = latestRec ? Number(latestRec.orphan_count || 0) : null;
+      const recHasIssue = latestRec && (driftCount > 0 || nakedCount > 0 || orphanCount > 0);
+      $("p4-rec-drift").textContent = latestRec ? String(driftCount) : "--";
+      $("p4-rec-badge").className = `badge ${!latestRec ? "" : (recHasIssue ? "red" : "green")}`;
+      $("p4-rec-foot").textContent = latestRec
+        ? `裸奔 SL ${nakedCount} · 孤儿单 ${orphanCount} · ${_p4ShortTs(latestRec.ts)}`
+        : "暂无对账记录";
+
+      if (badge) {
+        badge.className = `badge ${portStatus === "FROZEN" || recHasIssue ? "red" : "green"}`;
+        badge.textContent = portStatus === "FROZEN" || recHasIssue ? "只读 · 告警" : "只读 · 正常";
+      }
+
+      const riskBody = $("p4-risk-tbody");
+      if (risks.length === 0) {
+        _p4EmptyRow("p4-risk-tbody", 6, "暂无风控态记录。");
+      } else if (riskBody) {
+        const frag = document.createDocumentFragment();
+        risks.forEach((r) => {
+          const tr = document.createElement("tr");
+          tr.appendChild(_p4TextCell(r.scope_key, "mono"));
+          tr.appendChild(_p4TextCell(r.status));
+          tr.appendChild(_p4TextCell(_p4FmtNum(r.current_dd_pct, 2), "mono"));
+          tr.appendChild(_p4TextCell(_p4FmtNum(r.hwm_equity, 2), "mono"));
+          tr.appendChild(_p4TextCell(r.reason || "--"));
+          tr.appendChild(_p4TextCell(_p4ShortTs(r.updated_at), "mono"));
+          frag.appendChild(tr);
+        });
+        riskBody.replaceChildren(frag);
+      }
+
+      const intentBody = $("p4-intents-tbody");
+      if (intents.length === 0) {
+        _p4EmptyRow("p4-intents-tbody", 7, "暂无执行意图记录。");
+      } else if (intentBody) {
+        const frag = document.createDocumentFragment();
+        intents.forEach((it) => {
+          const tr = document.createElement("tr");
+          tr.appendChild(_p4TextCell(_p4ShortTs(it.created_at), "mono"));
+          tr.appendChild(_p4TextCell(it.strategy_id, "mono"));
+          tr.appendChild(_p4TextCell(it.symbol, "mono"));
+          tr.appendChild(_p4TextCell(it.action));
+          tr.appendChild(_p4TextCell(_p4FmtNum(it.target_lots, 2), "mono"));
+          tr.appendChild(_p4TextCell(it.status));
+          tr.appendChild(_p4TextCell(it.trace_id || "--", "mono"));
+          frag.appendChild(tr);
+        });
+        intentBody.replaceChildren(frag);
+      }
+
+      const dealBody = $("p4-deals-tbody");
+      if (deals.length === 0) {
+        _p4EmptyRow("p4-deals-tbody", 8, "暂无真实成交记录。");
+      } else if (dealBody) {
+        const frag = document.createDocumentFragment();
+        deals.forEach((d) => {
+          const tr = document.createElement("tr");
+          tr.appendChild(_p4TextCell(_p4ShortTs(d.deal_time), "mono"));
+          tr.appendChild(_p4TextCell(d.symbol, "mono"));
+          tr.appendChild(_p4TextCell(d.side));
+          tr.appendChild(_p4TextCell(_p4FmtNum(d.volume, 2), "mono"));
+          tr.appendChild(_p4TextCell(_p4FmtNum(d.expected_price, 5), "mono"));
+          tr.appendChild(_p4TextCell(_p4FmtNum(d.exec_price, 5), "mono"));
+          tr.appendChild(_p4TextCell(_p4FmtNum(d.slippage_points, 2), "mono"));
+          tr.appendChild(_p4TextCell(_p4FmtNum(d.swap, 2), "mono"));
+          frag.appendChild(tr);
+        });
+        dealBody.replaceChildren(frag);
+      }
+
+      const recBody = $("p4-reconciles-tbody");
+      if (reconciles.length === 0) {
+        _p4EmptyRow("p4-reconciles-tbody", 6, "暂无三向对账记录。");
+      } else if (recBody) {
+        const frag = document.createDocumentFragment();
+        reconciles.forEach((rc) => {
+          const tr = document.createElement("tr");
+          tr.appendChild(_p4TextCell(_p4ShortTs(rc.ts), "mono"));
+          tr.appendChild(_p4TextCell(rc.drift_count, "mono"));
+          tr.appendChild(_p4TextCell(rc.naked_sl_count, "mono"));
+          tr.appendChild(_p4TextCell(rc.orphan_count, "mono"));
+          tr.appendChild(_p4TextCell(rc.auto_action || "--"));
+          tr.appendChild(_p4TextCell(rc.resolved ? "是" : "否"));
+          frag.appendChild(tr);
+        });
+        recBody.replaceChildren(frag);
+      }
+    } catch (err) {
+      if (badge) {
+        badge.className = "badge red";
+        badge.textContent = "只读 · 加载失败";
+      }
+      if (notice) {
+        notice.classList.remove("hidden");
+        notice.textContent = `加载 P4 执行摘要失败: ${err && err.message ? err.message : String(err)}`;
+      }
+    }
+  }
+
   async function bootstrapData() {
-    await Promise.allSettled([loadOverview(), loadL0Summary(), loadHermesHealth(), loadN8nStatus(), loadArchives()]);
+    await Promise.allSettled([loadOverview(), loadL0Summary(), loadExecutionSummary(), loadHermesHealth(), loadN8nStatus(), loadArchives()]);
   }
 
   async function init() {
