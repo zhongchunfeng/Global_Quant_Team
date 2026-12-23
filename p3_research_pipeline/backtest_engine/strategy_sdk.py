@@ -45,6 +45,10 @@ class SymbolSpec:
     default_slippage_points: int
     max_lots_cap: float
     asset_class: str = "METAL"
+    swap_long: float = 0.0
+    swap_short: float = 0.0
+    swap_mode: int = 0
+    swap_rollover3days: int = 3
 
 
 @dataclass(frozen=True)

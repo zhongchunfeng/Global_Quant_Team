@@ -111,7 +111,11 @@ def fetch_symbol_spec(symbol: str) -> dict[str, Any]:
       SELECT symbol, asset_class, digits, point::float8,
              trade_contract_size::float8, trade_tick_value::float8, trade_tick_size::float8,
              volume_min::float8, volume_max::float8, volume_step::float8,
-             trade_stops_level, default_slippage_points, max_lots_cap::float8
+             trade_stops_level, default_slippage_points, max_lots_cap::float8,
+             COALESCE(swap_long, 0)::float8 AS swap_long,
+             COALESCE(swap_short, 0)::float8 AS swap_short,
+             COALESCE(swap_mode, 0) AS swap_mode,
+             COALESCE(swap_rollover3days, 3) AS swap_rollover3days
       FROM symbol_registry
       WHERE symbol = :'sym'
     ) t;
