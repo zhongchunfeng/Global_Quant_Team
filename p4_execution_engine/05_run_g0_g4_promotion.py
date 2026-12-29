@@ -33,12 +33,23 @@ DEFAULT_TIMEFRAME = "H1"
 DEFAULT_GITEA_PATH = "strategies/xau_donchian_h1.py"
 DEFAULT_MAGIC = 202601
 DEFAULT_CAPITAL_CAP = 10000.0
+DEFAULT_INITIAL_EQUITY = 100000.0
+DEFAULT_L0_MODE = "scale_and_halt_crisis"
+DEFAULT_IS_TRIALS = 1
+MAX_IS_TRIALS = 10000
 DEFAULT_GITEA_URL = "http://127.0.0.1:3001"
 DEFAULT_GITEA_REPO = "quant_cio/quant-strategies"
 DEFAULT_N8N_URL = "http://127.0.0.1:5678"
 DEFAULT_BACKTEST_URL = "http://172.17.0.1:8702"
 
 VALID_TIMEFRAMES = frozenset({"M1", "M5", "M15", "H1", "H4", "D1"})
+VALID_L0_MODES = frozenset({"off", "scale_only", "scale_and_halt_crisis", "halt_stress_and_crisis"})
+STAGE_ACTORS: dict[str, str] = {
+    "G0": "researcher",
+    "G1": "constructor",
+    "G2": "quantdev",
+    "G3": "backtest_engine",
+}
 SYMBOL_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 FILE_PATH_RE = re.compile(r"^[A-Za-z0-9_./-]+$")
 STRATEGY_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
@@ -139,6 +150,8 @@ def validate_url(raw: str, name: str) -> str:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError(f"{name} 非法，必须为 http(s) URL: {raw!r}")
+    if parsed.username or parsed.password:
+        raise ValueError(f"{name} 禁止内嵌明文凭据 (user:pass@host): {raw!r}")
     return url
 
 
@@ -190,6 +203,47 @@ def validate_capital_cap(value: float) -> float:
     if not math.isfinite(num) or num <= 0.0:
         raise ValueError(f"--capital-cap 必须为有限正数: {value!r}")
     return num
+
+
+def validate_initial_equity(value: float) -> float:
+    if isinstance(value, bool):
+        raise ValueError("--initial-equity 必须为有限正数")
+    num = float(value)
+    if not math.isfinite(num) or num <= 0.0:
+        raise ValueError(f"--initial-equity 必须为有限正数: {value!r}")
+    return num
+
+
+def validate_l0_mode(raw: str) -> str:
+    cleaned = str(raw or "").strip().lower()
+    if cleaned not in VALID_L0_MODES:
+        raise ValueError(f"--l0-mode 必须在 {sorted(VALID_L0_MODES)} 内: {raw!r}")
+    return cleaned
+
+
+def validate_is_trials(value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1 or value > MAX_IS_TRIALS:
+        raise ValueError(f"--is-trials 必须为 1..{MAX_IS_TRIALS} 整数: {value!r}")
+    return value
+
+
+def load_dossier_file(dossier_file: str | None) -> dict[str, Any] | None:
+    if dossier_file is None:
+        return None
+    path = os.path.abspath(dossier_file)
+    if not os.path.isfile(path):
+        raise ValueError(f"--dossier-file 不存在或不是普通文件: {dossier_file}")
+    with open(path, encoding="utf-8") as fh:
+        try:
+            parsed = json.loads(fh.read(), parse_constant=_reject_non_finite)
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise ValueError(f"--dossier-file JSON 解析失败: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("--dossier-file 必须为 JSON object (dict)")
+    schema_ver = parsed.get("schema_version")
+    if schema_ver is not None and schema_ver != "g2_dossier_v1":
+        raise ValueError(f"--dossier-file schema_version 不受支持: {schema_ver!r}")
+    return parsed
 
 
 def parse_params_json(raw: str | None, *, required: bool) -> dict[str, Any] | None:
@@ -259,12 +313,20 @@ def _extract_metrics_slice(metrics: dict[str, Any]) -> dict[str, Any]:
         "net_return_pct": metrics.get("net_return_pct"),
         "max_drawdown_pct": metrics.get("max_drawdown_pct"),
         "trades_count": metrics.get("trades_count"),
+        "deflated_sharpe_prob": metrics.get("deflated_sharpe_prob"),
+        "l0_gate_active": metrics.get("l0_gate_active"),
         "swap_cost_usd": metrics.get("swap_cost_usd"),
         "rollover_nights": metrics.get("rollover_nights"),
         "gap_slippage_cost_usd": metrics.get("gap_slippage_cost_usd"),
+        "gap_extra_slippage_usd": metrics.get("gap_extra_slippage_usd", metrics.get("gap_slippage_cost_usd")),
+        "gap_through_sl_loss_usd": metrics.get("gap_through_sl_loss_usd"),
         "gap_stop_count": metrics.get("gap_stop_count"),
         "cost_drag_ratio": metrics.get("cost_drag_ratio"),
         "swap_warnings": metrics.get("swap_warnings") or [],
+        "r_multiple_summary": metrics.get("r_multiple_summary"),
+        "long_short_breakdown": metrics.get("long_short_breakdown"),
+        "buy_and_hold_benchmark": metrics.get("buy_and_hold_benchmark"),
+        "swap_spec_snapshot": metrics.get("swap_spec_snapshot"),
     }
 
 
@@ -301,11 +363,17 @@ def run_is_check(
     strategy_source: str,
     backtest_token: str,
     params_override: dict[str, Any] | None = None,
+    initial_equity: float = DEFAULT_INITIAL_EQUITY,
+    l0_risk_gate_mode: str = "off",
+    is_trials_count: int = DEFAULT_IS_TRIALS,
 ) -> dict[str, Any]:
     """仅调用 /evaluate/is 评估候选参数并做 L0 A/B 对比，零 OOS/Gitea/DB 触碰。"""
     clean_bt_url = validate_url(backtest_url, "--backtest-url")
     clean_symbol = validate_symbol(symbol)
     clean_tf = validate_timeframe(timeframe)
+    clean_equity = validate_initial_equity(initial_equity)
+    clean_l0 = validate_l0_mode(l0_risk_gate_mode)
+    clean_trials = validate_is_trials(is_trials_count)
     candidates = [params_override] if params_override is not None else list(DEFAULT_IS_CANDIDATES)
     headers = {"Authorization": f"Bearer {backtest_token}"}
 
@@ -322,8 +390,10 @@ def run_is_check(
                 "timeframe": clean_tf,
                 "strategy_source": strategy_source,
                 "params": params,
+                "initial_equity": clean_equity,
+                "is_trials_count": clean_trials,
                 "compare_l0_gate": True,
-                "l0_risk_gate_mode": "off",
+                "l0_risk_gate_mode": clean_l0,
             },
             headers=headers,
             timeout=180,
@@ -348,6 +418,9 @@ def run_is_check(
         "mode": "is-check",
         "symbol": clean_symbol,
         "timeframe": clean_tf,
+        "initial_equity": clean_equity,
+        "l0_risk_gate_mode": clean_l0,
+        "is_trials_count": clean_trials,
         "candidates_count": len(results),
         "recommended_params": best_params if best_sharpe > 0 else None,
         "results": results,
@@ -477,13 +550,21 @@ def advance_wf05_gates(
     gitea_path: str,
     git_commit: str,
     params: dict[str, Any],
+    initial_equity: float = DEFAULT_INITIAL_EQUITY,
+    l0_risk_gate_mode: str = DEFAULT_L0_MODE,
+    is_trials_count: int = DEFAULT_IS_TRIALS,
+    stage_actors: bool = True,
 ) -> tuple[bool, list[dict[str, Any]], dict[str, Any]]:
     """通过 WF-05 仅传 gitea_path + git_commit 推进 G0->G1->G2->G3，严禁传裸 strategy_source。"""
     clean_n8n = validate_url(n8n_url, "--n8n-url")
+    clean_equity = validate_initial_equity(initial_equity)
+    clean_l0 = validate_l0_mode(l0_risk_gate_mode)
+    clean_trials = validate_is_trials(is_trials_count)
     stages_log: list[dict[str, Any]] = []
     last_resp: dict[str, Any] = {}
 
     for stage in ("G0", "G1", "G2", "G3"):
+        actor = STAGE_ACTORS[stage] if stage_actors else "quantdev"
         payload = {
             "strategy_id": strategy_id,
             "target_stage": stage,
@@ -492,7 +573,11 @@ def advance_wf05_gates(
             "gitea_path": gitea_path,
             "git_commit": git_commit,
             "author": "quantdev",
+            "actor": actor,
             "params": params,
+            "initial_equity": clean_equity,
+            "l0_risk_gate_mode": clean_l0,
+            "is_trials_count": clean_trials,
         }
         code, resp = http_json_request(
             "POST",
@@ -505,6 +590,7 @@ def advance_wf05_gates(
         stages_log.append(
             {
                 "stage": stage,
+                "actor": actor,
                 "http_status": code,
                 "ok": ok,
                 "response": resp_dict,
@@ -530,6 +616,79 @@ def _select_backtest_max_dd(is_metrics: dict[str, Any], oos_metrics: dict[str, A
     return round(max(vals), 2)
 
 
+def _compact_json(obj: Any) -> str:
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True)
+
+
+def _format_lookahead_section(dossier: dict[str, Any] | None) -> str:
+    codegen = dossier.get("codegen") if isinstance(dossier, dict) else None
+    decls = codegen.get("lookahead_declarations") if isinstance(codegen, dict) else None
+    if not isinstance(decls, dict) or not decls:
+        return "[四项防前视声明] 未附 G2 档案声明（需投委会人工核对源码 shift/撮合/柱内顺序/L0 PIT 合规）"
+    return (
+        f"[四项防前视声明] shift_discipline={decls.get('shift_discipline')} | "
+        f"fill_assumption={decls.get('fill_assumption')} | "
+        f"intrabar_order={decls.get('intrabar_order')} | "
+        f"l0_pit_compliance={decls.get('l0_pit_compliance')}"
+    )
+
+
+def _format_param_grid_section(dossier: dict[str, Any] | None) -> str:
+    grid = dossier.get("is_grid_results") if isinstance(dossier, dict) else None
+    if not isinstance(grid, list) or not grid:
+        return "[参数邻域平台表] 未附 G2 网格平台记录"
+    rows: list[str] = []
+    for idx, item in enumerate(grid, 1):
+        m = item.get("metrics") if isinstance(item, dict) and isinstance(item.get("metrics"), dict) else {}
+        rows.append(
+            f"#{idx}(params={_compact_json(item.get('params'))}, sharpe={m.get('sharpe_annual')}, "
+            f"ret={m.get('net_return_pct')}%, dd={m.get('max_drawdown_pct')}%, trades={m.get('trades_count')})"
+        )
+    return "[参数邻域平台表] " + " ; ".join(rows)
+
+
+def _format_gap_and_swap_detail(label: str, metrics: dict[str, Any]) -> str:
+    ls_brk = metrics.get("long_short_breakdown")
+    swap_spec = metrics.get("swap_spec_snapshot")
+    gap_extra = metrics.get("gap_extra_slippage_usd", metrics.get("gap_slippage_cost_usd"))
+    gap_through = metrics.get("gap_through_sl_loss_usd")
+    return (
+        f"[{label} 多空/Swap/跳空穿仓拆解] long_short_breakdown={_compact_json(ls_brk)} | "
+        f"swap_spec_snapshot={_compact_json(swap_spec)} | "
+        f"gap_stop_count={metrics.get('gap_stop_count')} | "
+        f"gap_extra_slippage_usd={gap_extra} | "
+        f"gap_through_sl_loss_usd={gap_through}"
+    )
+
+
+def _format_r_and_alpha_detail(label: str, metrics: dict[str, Any]) -> str:
+    r_sum = metrics.get("r_multiple_summary")
+    bh = metrics.get("buy_and_hold_benchmark")
+    return (
+        f"[{label} 逐笔 R 分布与 Buy&Hold Alpha] r_multiple_summary={_compact_json(r_sum)} | "
+        f"buy_and_hold_benchmark={_compact_json(bh)}"
+    )
+
+
+def _format_constructor_section(dossier: dict[str, Any] | None) -> str:
+    if not isinstance(dossier, dict):
+        return "[交易假说与 Constructor 组合审查] 未附 G2 档案"
+    hyp = dossier.get("hypothesis") if isinstance(dossier.get("hypothesis"), dict) else {}
+    rev = dossier.get("constructor_review") if isinstance(dossier.get("constructor_review"), dict) else {}
+    ab = dossier.get("l0_ab_comparison")
+    return (
+        f"[G0 交易假说] thesis={hyp.get('thesis')} | expected_regime={hyp.get('expected_regime')} | "
+        f"failure_regimes={_compact_json(hyp.get('failure_regimes'))}\n"
+        f"[L0 风险总闸 A/B 对比] {_compact_json(ab)}\n"
+        f"[Constructor 组合审查意见] approve_for_pr={rev.get('approve_for_pr')} | "
+        f"recommended_capital_cap={rev.get('recommended_capital_cap')} | "
+        f"correlation_assessment={rev.get('correlation_assessment')} | "
+        f"l0_bucket_feasibility={rev.get('l0_bucket_feasibility')} | "
+        f"tail_and_concentration_note={rev.get('tail_and_concentration_note')} | "
+        f"conditions={_compact_json(rev.get('conditions'))}"
+    )
+
+
 def build_wf06_report_text(
     *,
     strategy_id: str,
@@ -542,33 +701,57 @@ def build_wf06_report_text(
     is_metrics: dict[str, Any],
     oos_metrics: dict[str, Any],
     oos_is_ratio: Any,
+    initial_equity: float | None = None,
+    l0_risk_gate_mode: str | None = None,
+    is_trials_count: int | None = None,
+    effective_n_trials: Any = None,
+    split_meta: dict[str, Any] | None = None,
+    gate_policy: dict[str, Any] | None = None,
+    dossier: dict[str, Any] | None = None,
 ) -> str:
-    params_compact = json.dumps(params, ensure_ascii=False, sort_keys=True)
-    return (
-        f"策略 {strategy_id} ({symbol} {timeframe}) 已通过 G0->G3 全量门禁与 OOS 盲测，参数={params_compact}。\n"
-        f"[供应链指纹] file_path={file_path} | git_commit={git_commit} | source_sha256={source_sha256}\n"
-        f"[样本内 IS 绩效] sharpe_annual={is_metrics.get('sharpe_annual')}, "
-        f"net_return_pct={is_metrics.get('net_return_pct')}%, "
-        f"max_drawdown_pct={is_metrics.get('max_drawdown_pct')}%, "
-        f"trades_count={is_metrics.get('trades_count')}, "
-        f"swap_cost_usd={is_metrics.get('swap_cost_usd')}, "
-        f"rollover_nights={is_metrics.get('rollover_nights')}, "
-        f"gap_slippage_cost_usd={is_metrics.get('gap_slippage_cost_usd')}, "
-        f"gap_stop_count={is_metrics.get('gap_stop_count')}, "
-        f"cost_drag_ratio={is_metrics.get('cost_drag_ratio')}, "
-        f"swap_warnings={is_metrics.get('swap_warnings') or []}\n"
-        f"[样本外 OOS 盲测] oos_is_ratio={oos_is_ratio}, "
-        f"sharpe_annual={oos_metrics.get('sharpe_annual')}, "
-        f"net_return_pct={oos_metrics.get('net_return_pct')}%, "
-        f"max_drawdown_pct={oos_metrics.get('max_drawdown_pct')}%, "
-        f"trades_count={oos_metrics.get('trades_count')}, "
-        f"swap_cost_usd={oos_metrics.get('swap_cost_usd')}, "
-        f"rollover_nights={oos_metrics.get('rollover_nights')}, "
-        f"gap_slippage_cost_usd={oos_metrics.get('gap_slippage_cost_usd')}, "
-        f"gap_stop_count={oos_metrics.get('gap_stop_count')}, "
-        f"cost_drag_ratio={oos_metrics.get('cost_drag_ratio')}, "
-        f"swap_warnings={oos_metrics.get('swap_warnings') or []}"
-    )
+    params_compact = _compact_json(params)
+    lines = [
+        f"策略 {strategy_id} ({symbol} {timeframe}) 已通过 G0->G3 全量门禁与 OOS 盲测，参数={params_compact}。",
+        f"[供应链指纹] file_path={file_path} | git_commit={git_commit} | source_sha256={source_sha256}",
+        (
+            f"[评估配置与试验披露] initial_equity={initial_equity} | l0_risk_gate_mode={l0_risk_gate_mode} | "
+            f"is_trials_count={is_trials_count} | effective_n_trials={effective_n_trials} | "
+            f"split_meta={_compact_json(split_meta)} | gate_policy={_compact_json(gate_policy)}"
+        ),
+        _format_lookahead_section(dossier),
+        _format_param_grid_section(dossier),
+        (
+            f"[样本内 IS 绩效] sharpe_annual={is_metrics.get('sharpe_annual')}, "
+            f"net_return_pct={is_metrics.get('net_return_pct')}%, "
+            f"max_drawdown_pct={is_metrics.get('max_drawdown_pct')}%, "
+            f"trades_count={is_metrics.get('trades_count')}, "
+            f"swap_cost_usd={is_metrics.get('swap_cost_usd')}, "
+            f"rollover_nights={is_metrics.get('rollover_nights')}, "
+            f"gap_slippage_cost_usd={is_metrics.get('gap_slippage_cost_usd')}, "
+            f"gap_stop_count={is_metrics.get('gap_stop_count')}, "
+            f"cost_drag_ratio={is_metrics.get('cost_drag_ratio')}, "
+            f"swap_warnings={is_metrics.get('swap_warnings') or []}"
+        ),
+        (
+            f"[样本外 OOS 盲测] oos_is_ratio={oos_is_ratio}, "
+            f"sharpe_annual={oos_metrics.get('sharpe_annual')}, "
+            f"net_return_pct={oos_metrics.get('net_return_pct')}%, "
+            f"max_drawdown_pct={oos_metrics.get('max_drawdown_pct')}%, "
+            f"trades_count={oos_metrics.get('trades_count')}, "
+            f"swap_cost_usd={oos_metrics.get('swap_cost_usd')}, "
+            f"rollover_nights={oos_metrics.get('rollover_nights')}, "
+            f"gap_slippage_cost_usd={oos_metrics.get('gap_slippage_cost_usd')}, "
+            f"gap_stop_count={oos_metrics.get('gap_stop_count')}, "
+            f"cost_drag_ratio={oos_metrics.get('cost_drag_ratio')}, "
+            f"swap_warnings={oos_metrics.get('swap_warnings') or []}"
+        ),
+        _format_r_and_alpha_detail("IS", is_metrics),
+        _format_r_and_alpha_detail("OOS", oos_metrics),
+        _format_gap_and_swap_detail("IS", is_metrics),
+        _format_gap_and_swap_detail("OOS", oos_metrics),
+        _format_constructor_section(dossier),
+    ]
+    return "\n".join(lines)
 
 
 def build_cio_signoff_command(
@@ -652,6 +835,45 @@ def _invoke_wf06_review(
     return summary, approved
 
 
+def _enforce_constructor_approval(
+    dossier: dict[str, Any] | None,
+    *,
+    override_reject: bool = False,
+) -> None:
+    if not isinstance(dossier, dict):
+        return
+    review = dossier.get("constructor_review")
+    if not isinstance(review, dict):
+        return
+    if review.get("approve_for_pr") is False and not override_reject:
+        raise ValueError(
+            "G2 档案 constructor_review.approve_for_pr 为 False，拒绝推进；"
+            "如确需人工审计特批，请显式传入 --override-constructor-reject"
+        )
+
+
+def _notify_recommended_capital_cap(
+    args: argparse.Namespace,
+    dossier: dict[str, Any] | None,
+) -> None:
+    if getattr(args, "_capital_cap_explicit", False) or not isinstance(dossier, dict):
+        return
+    review = dossier.get("constructor_review")
+    if not isinstance(review, dict):
+        return
+    rec_cap = review.get("recommended_capital_cap")
+    if isinstance(rec_cap, bool) or not isinstance(rec_cap, (int, float)):
+        return
+    cap_val = float(rec_cap)
+    if math.isfinite(cap_val) and cap_val > 0.0:
+        print(
+            f"[提示] 未显式覆写 --capital-cap，当前沿用默认值 {args.capital_cap:g} USD；"
+            f"G2 档案 constructor_review.recommended_capital_cap={cap_val:g} USD，"
+            f"如需采纳请显式指定 --capital-cap {cap_val:g}",
+            file=sys.stderr,
+        )
+
+
 def run_promote_g4(
     *,
     params: dict[str, Any],
@@ -667,13 +889,23 @@ def run_promote_g4(
     strategy_source: str,
     gitea_token: str,
     skip_wf06: bool = False,
+    initial_equity: float = DEFAULT_INITIAL_EQUITY,
+    l0_risk_gate_mode: str = DEFAULT_L0_MODE,
+    is_trials_count: int = DEFAULT_IS_TRIALS,
+    stage_actors: bool = True,
+    dossier: dict[str, Any] | None = None,
+    override_constructor_reject: bool = False,
 ) -> dict[str, Any]:
+    _enforce_constructor_approval(dossier, override_reject=override_constructor_reject)
     clean_symbol = validate_symbol(symbol)
     clean_tf = validate_timeframe(timeframe)
     clean_path = validate_gitea_path(gitea_path)
     clean_sid = validate_strategy_id(strategy_id)
     clean_magic = validate_magic(magic)
     clean_cap = validate_capital_cap(capital_cap)
+    clean_equity = validate_initial_equity(initial_equity)
+    clean_l0 = validate_l0_mode(l0_risk_gate_mode)
+    clean_trials = validate_is_trials(is_trials_count)
     clean_n8n = validate_url(n8n_url, "--n8n-url")
 
     gitea_info = sync_source_to_gitea(
@@ -693,6 +925,10 @@ def run_promote_g4(
         gitea_path=gitea_info["file_path"],
         git_commit=gitea_info["git_commit"],
         params=params,
+        initial_equity=clean_equity,
+        l0_risk_gate_mode=clean_l0,
+        is_trials_count=clean_trials,
+        stage_actors=stage_actors,
     )
     if not gates_ok:
         failed_stage = stages_log[-1]["stage"] if stages_log else "UNKNOWN"
@@ -710,6 +946,9 @@ def run_promote_g4(
     is_metrics = g3_art.get("is_metrics") if isinstance(g3_art.get("is_metrics"), dict) else {}
     oos_metrics = g3_art.get("oos_metrics") if isinstance(g3_art.get("oos_metrics"), dict) else {}
     oos_is_ratio = g3_art.get("oos_is_ratio")
+    effective_n_trials = g3_art.get("effective_n_trials")
+    split_meta = g3_art.get("split_meta") if isinstance(g3_art.get("split_meta"), dict) else None
+    gate_policy = g3_art.get("gate_policy") if isinstance(g3_art.get("gate_policy"), dict) else None
     backtest_max_dd = _select_backtest_max_dd(is_metrics, oos_metrics)
 
     report_text = build_wf06_report_text(
@@ -723,6 +962,13 @@ def run_promote_g4(
         is_metrics=is_metrics,
         oos_metrics=oos_metrics,
         oos_is_ratio=oos_is_ratio,
+        initial_equity=clean_equity,
+        l0_risk_gate_mode=clean_l0,
+        is_trials_count=clean_trials,
+        effective_n_trials=effective_n_trials,
+        split_meta=split_meta,
+        gate_policy=gate_policy,
+        dossier=dossier,
     )
 
     wf06_approved: bool | None = None
@@ -775,11 +1021,15 @@ def run_promote_g4(
         "symbol": clean_symbol,
         "timeframe": clean_tf,
         "params": params,
+        "initial_equity": clean_equity,
+        "l0_risk_gate_mode": clean_l0,
+        "is_trials_count": clean_trials,
+        "effective_n_trials": effective_n_trials,
         "magic": clean_magic,
         "capital_cap": clean_cap,
         "backtest_max_dd_pct": backtest_max_dd,
         "gitea": gitea_info,
-        "stages": [{"stage": s["stage"], "http_status": s["http_status"], "ok": s["ok"]} for s in stages_log],
+        "stages": [{"stage": s["stage"], "actor": s["actor"], "http_status": s["http_status"], "ok": s["ok"]} for s in stages_log],
         "is_metrics": _extract_metrics_slice(is_metrics),
         "oos_metrics": _extract_metrics_slice(oos_metrics),
         "oos_is_ratio": oos_is_ratio,
@@ -791,17 +1041,68 @@ def run_promote_g4(
     }
 
 
+class _TrackExplicitAction(argparse.Action):
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        setattr(namespace, self.dest, values)
+        setattr(namespace, f"_{self.dest}_explicit", True)
+
+
+def _merge_dossier_defaults(args: argparse.Namespace, dossier: dict[str, Any] | None) -> dict[str, Any]:
+    """合并 --dossier-file 默认值，显式命令行参数始终拥有最高优先级。"""
+    resolved = {
+        "symbol": args.symbol,
+        "timeframe": args.timeframe,
+        "gitea_path": args.gitea_path,
+        "strategy_id": args.strategy_id,
+        "initial_equity": args.initial_equity,
+        "l0_mode": args.l0_mode,
+        "is_trials": args.is_trials,
+        "params": parse_params_json(args.params_json, required=False),
+    }
+    if not isinstance(dossier, dict):
+        return resolved
+
+    field_map = (
+        ("symbol", "symbol"),
+        ("timeframe", "timeframe"),
+        ("gitea_path", "gitea_path"),
+        ("strategy_id", "strategy_id"),
+        ("initial_equity", "initial_equity"),
+        ("l0_mode", "l0_risk_gate_mode"),
+        ("is_trials", "is_trials_count"),
+    )
+    for arg_name, d_key in field_map:
+        if not getattr(args, f"_{arg_name}_explicit", False) and dossier.get(d_key) is not None:
+            resolved[arg_name] = dossier[d_key]
+
+    if resolved["params"] is None and isinstance(dossier.get("recommended_params"), dict):
+        resolved["params"] = dossier["recommended_params"]
+    return resolved
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="P4 策略 IS 预检与 Gitea 指纹绑定 G0->G4 推进工具")
     parser.add_argument("--mode", required=True, choices=["is-check", "promote-g4"], help="执行模式：is-check 或 promote-g4")
     parser.add_argument("--strategy-file", default=None, help="可选：外部策略 .py 文件路径（默认使用 GoldDonchianBaseline）")
-    parser.add_argument("--params-json", default=None, help="策略参数 JSON object（promote-g4 模式必填；is-check 可选）")
-    parser.add_argument("--symbol", default=DEFAULT_SYMBOL, help=f"交易标的，默认 {DEFAULT_SYMBOL}")
-    parser.add_argument("--timeframe", default=DEFAULT_TIMEFRAME, help=f"K 线周期，默认 {DEFAULT_TIMEFRAME}")
-    parser.add_argument("--gitea-path", default=DEFAULT_GITEA_PATH, help=f"Gitea 仓库内相对路径，默认 {DEFAULT_GITEA_PATH}")
-    parser.add_argument("--strategy-id", default=None, help="策略 ID，默认 xau_donchian_<unix_ts>")
+    parser.add_argument("--params-json", default=None, help="策略参数 JSON object（promote-g4 模式未传 --dossier-file 时必填；is-check 可选）")
+    parser.add_argument("--dossier-file", default=None, help="可选：Mac 端产出的 g2_dossier_v1 JSON 档案路径")
+    parser.add_argument("--symbol", default=DEFAULT_SYMBOL, action=_TrackExplicitAction, help=f"交易标的，默认 {DEFAULT_SYMBOL}")
+    parser.add_argument("--timeframe", default=DEFAULT_TIMEFRAME, action=_TrackExplicitAction, help=f"K 线周期，默认 {DEFAULT_TIMEFRAME}")
+    parser.add_argument("--gitea-path", default=DEFAULT_GITEA_PATH, action=_TrackExplicitAction, help=f"Gitea 仓库内相对路径，默认 {DEFAULT_GITEA_PATH}")
+    parser.add_argument("--strategy-id", default=None, action=_TrackExplicitAction, help="策略 ID，默认 xau_donchian_<unix_ts>")
+    parser.add_argument("--initial-equity", type=float, default=DEFAULT_INITIAL_EQUITY, action=_TrackExplicitAction, help=f"初始资金 USD，默认 {DEFAULT_INITIAL_EQUITY:g}")
+    parser.add_argument("--l0-mode", default=DEFAULT_L0_MODE, action=_TrackExplicitAction, help=f"L0 风险总闸模式 (off|scale_only|scale_and_halt_crisis|halt_stress_and_crisis)，默认 {DEFAULT_L0_MODE}")
+    parser.add_argument("--is-trials", type=int, default=DEFAULT_IS_TRIALS, action=_TrackExplicitAction, help=f"IS 累计试验次数 (1..{MAX_IS_TRIALS})，默认 {DEFAULT_IS_TRIALS}")
+    parser.add_argument("--stage-actors", action=argparse.BooleanOptionalAction, default=True, help="按关口启用分角色 actor 推进 WF-05（默认开启）")
     parser.add_argument("--magic", type=int, default=DEFAULT_MAGIC, help=f"推荐 MT5 Magic Number，默认 {DEFAULT_MAGIC}")
-    parser.add_argument("--capital-cap", type=float, default=DEFAULT_CAPITAL_CAP, help=f"推荐资金上限 USD，默认 {DEFAULT_CAPITAL_CAP:g}")
+    parser.add_argument("--capital-cap", type=float, default=DEFAULT_CAPITAL_CAP, action=_TrackExplicitAction, help=f"推荐资金上限 USD，默认 {DEFAULT_CAPITAL_CAP:g}")
+    parser.add_argument("--override-constructor-reject", action="store_true", help="显式覆写 G2 档案 constructor_review.approve_for_pr=False 驳回拦截")
     parser.add_argument("--gitea-url", default=DEFAULT_GITEA_URL, help=f"Gitea 地址，默认 {DEFAULT_GITEA_URL}")
     parser.add_argument("--gitea-repo", default=DEFAULT_GITEA_REPO, help=f"Gitea 仓库，默认 {DEFAULT_GITEA_REPO}")
     parser.add_argument("--n8n-url", default=DEFAULT_N8N_URL, help=f"n8n 地址，默认 {DEFAULT_N8N_URL}")
@@ -814,31 +1115,43 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     secrets: list[str] = []
     try:
+        dossier = load_dossier_file(args.dossier_file)
+        _enforce_constructor_approval(dossier, override_reject=bool(args.override_constructor_reject))
+        resolved = _merge_dossier_defaults(args, dossier)
         strategy_source = load_strategy_source(args.strategy_file)
-        validate_symbol(args.symbol)
-        validate_timeframe(args.timeframe)
+        symbol = validate_symbol(resolved["symbol"])
+        timeframe = validate_timeframe(resolved["timeframe"])
+        initial_equity = validate_initial_equity(resolved["initial_equity"])
+        l0_mode = validate_l0_mode(resolved["l0_mode"])
+        is_trials = validate_is_trials(int(resolved["is_trials"]))
+
         if args.mode == "is-check":
             validate_url(args.backtest_url, "--backtest-url")
-            params = parse_params_json(args.params_json, required=False)
             bt_token = load_env_token("BACKTEST_AUTH_TOKEN")
             secrets.append(bt_token)
+            is_l0_mode = l0_mode if (getattr(args, "_l0_mode_explicit", False) or dossier is not None) else "off"
             out = run_is_check(
                 backtest_url=args.backtest_url,
-                symbol=args.symbol,
-                timeframe=args.timeframe,
+                symbol=symbol,
+                timeframe=timeframe,
                 strategy_source=strategy_source,
                 backtest_token=bt_token,
-                params_override=params,
+                params_override=resolved["params"],
+                initial_equity=initial_equity,
+                l0_risk_gate_mode=is_l0_mode,
+                is_trials_count=is_trials,
             )
             print(redact_secrets(json.dumps(out, ensure_ascii=False, indent=2), secrets))
             return 0
 
-        params = parse_params_json(args.params_json, required=True)
-        assert params is not None
-        sid = validate_strategy_id(args.strategy_id or f"xau_donchian_{int(time.time())}")
-        validate_gitea_path(args.gitea_path)
+        params = resolved["params"]
+        if params is None:
+            raise ValueError("--mode promote-g4 必须显式提供 --params-json（或在 --dossier-file 中提供 recommended_params）")
+        sid = validate_strategy_id(resolved["strategy_id"] or f"xau_donchian_{int(time.time())}")
+        gitea_path = validate_gitea_path(resolved["gitea_path"])
         validate_magic(args.magic)
         validate_capital_cap(args.capital_cap)
+        _notify_recommended_capital_cap(args, dossier)
         validate_url(args.gitea_url, "--gitea-url")
         validate_gitea_repo(args.gitea_repo)
         validate_url(args.n8n_url, "--n8n-url")
@@ -846,9 +1159,9 @@ def main(argv: list[str] | None = None) -> int:
         secrets.append(gitea_token)
         out = run_promote_g4(
             params=params,
-            symbol=args.symbol,
-            timeframe=args.timeframe,
-            gitea_path=args.gitea_path,
+            symbol=symbol,
+            timeframe=timeframe,
+            gitea_path=gitea_path,
             strategy_id=sid,
             magic=args.magic,
             capital_cap=args.capital_cap,
@@ -858,6 +1171,12 @@ def main(argv: list[str] | None = None) -> int:
             strategy_source=strategy_source,
             gitea_token=gitea_token,
             skip_wf06=args.skip_wf06,
+            initial_equity=initial_equity,
+            l0_risk_gate_mode=l0_mode,
+            is_trials_count=is_trials,
+            stage_actors=bool(args.stage_actors),
+            dossier=dossier,
+            override_constructor_reject=bool(args.override_constructor_reject),
         )
     except Exception as exc:  # noqa: BLE001
         print(f"错误: {redact_secrets(str(exc), secrets)}", file=sys.stderr)

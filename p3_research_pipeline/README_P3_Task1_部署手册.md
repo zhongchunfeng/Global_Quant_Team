@@ -52,30 +52,27 @@ ssh -N -L 3001:127.0.0.1:3001 spooner@100.75.93.73
    - 分支名称模式：`main`
    - 勾选 **「禁止直接推送（Disable push）」**（或仅允许 `quant_cio` 白名单合并）
    - 勾选 **「启用合并审查 / 需要 Pull Request」**；
-4. **新建研发机器人/开发账号 `quantdev`**：赋予 `quant-strategies` 的写（Write）权限（允许开 `feat/*` 分支提 PR，但**无权合并进 `main`**），并生成一个 Gitea Personal Access Token 供后续 Mac `quantdev` 使用。
-
-    mac-quantdev Token   6101d7b6e59684a75b8569fe56b769bcd609ce53
-                                                                                                                                                                                   
-┌──(spooner㉿AutoServices)-[~/docker/p3_research_pipeline/backtest_engine]
-└─$ echo "--- 回测引擎 (:8702) ---"
-sudo grep BACKTEST_AUTH_TOKEN /etc/quant-bridge/backtest.env
-echo "--- validator (:8643) / risk (:8644) / compliance (:8646) / cio-advisor (:8647) ---"
-for p in validator risk compliance cio-advisor; do
-  echo "[$p] $(grep '^API_SERVER_KEY=' ~/.hermes/profiles/$p/.env)"
-done
---- 回测引擎 (:8702) ---
-[sudo] password for spooner: 
-BACKTEST_AUTH_TOKEN=de4f18d21d86bbc10cf33cc3c49ed7b42820b1278dda504b
---- validator (:8643) / risk (:8644) / compliance (:8646) / cio-advisor (:8647) ---
-[validator] API_SERVER_KEY=22f8e4b06dd9d2c746ddc174b2eccd967112034318285ce8
-[risk] API_SERVER_KEY=5ec3e3e2a3a47c2127d104817999eceabab46cbe1c751af2
-[compliance] API_SERVER_KEY=2bfbbb52656d04543f106916470f496eef3db4a5f5a709da
-[cio-advisor] API_SERVER_KEY=9dafb834fbb4078ec232bca80773fb1bde6f19d9321f1fe5
+4. **新建研发机器人/开发账号 `quantdev`**：赋予 `quant-strategies` 的写（Write）权限（允许开 `feat/*` 分支提 PR，但**无权合并进 `main`**），并生成一个 Gitea Personal Access Token 供后续 Mac `quantdev` 使用（请存入 macOS Keychain 或 `0600` 权限的 `~/.config/quant-team/mac_research.env`，**严禁写入 Git 仓库或文档**）。
 
 ---
 
-[researcher] API_SERVER_KEY=ef58baad4efc6cfe53f19395ba49e9b71bb64c90af031554
+## 附录：密钥查看命令示例（已脱敏，严禁落盘明文）
 
-[constructor] API_SERVER_KEY=69c559d2258a21c377c9ac2183cff4b202d5a650473ce33e
+> [!CAUTION]
+> 以下为当年部署排查时的命令示例；实际生产环境请将所有 Token/Key 隔离存放于 `/etc/quant-bridge/*.env`（`root:root 0600`）与 `~/.hermes/profiles/<role>/.env`（`0600`），并定期轮换：
 
-[quantdev] API_SERVER_KEY=9a3bc62481e08eb40a6ebda55ef66ddf4b9070243e51f3f6
+```bash
+# Mac 侧最小特权 Gitea 写入令牌（仅推 feat/* 分支，无 main 合并权）
+# GITEA_QUANTDEV_TOKEN=<REDACTED_ROTATE_IN_GITEA>
+
+# NUC 侧回测服务与多席 Hermes 密钥排查命令（仅打印键长，不回显明文）
+sudo awk -F= '/^BACKTEST_AUTH_TOKEN=/{print $1 " (len=" length($2) ")"}' /etc/quant-bridge/backtest.env
+for p in validator risk compliance cio-advisor; do
+  awk -F= -v role="$p" '/^API_SERVER_KEY=/{print "[" role "] " $1 " (len=" length($2) ")"}' "$HOME/.hermes/profiles/$p/.env"
+done
+
+# Mac 侧三席研究网关密钥占位符（运行时自动读取 ~/.hermes/profiles/<role>/.env）
+# [researcher] API_SERVER_KEY=<REDACTED_ROTATE_IN_HERMES>
+# [constructor] API_SERVER_KEY=<REDACTED_ROTATE_IN_HERMES>
+# [quantdev] API_SERVER_KEY=<REDACTED_ROTATE_IN_HERMES>
+```

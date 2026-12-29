@@ -30,6 +30,15 @@ from typing import Any
 from strategy_sdk import Bar, BaseStrategy, GlobalRiskState, Signal, SymbolSpec
 
 VALID_L0_MODES = {"off", "scale_only", "scale_and_halt_crisis", "halt_stress_and_crisis"}
+REGIME_NAMES = ("NORMAL", "FRAGILE", "STRESS", "CRISIS", "UNKNOWN")
+EXECUTION_PROTOCOL: dict[str, str] = {
+    "lookahead_guard": "strict_bar_by_bar_closed_history_slice",
+    "entry_fill_rule": "next_bar_open_plus_half_spread_and_slippage",
+    "intrabar_sl_tp_priority": "stop_loss_before_take_profit_conservative",
+    "gap_stop_priority": "overnight_gap_stop_checked_before_new_signal",
+    "l0_pit_rule": "release_time_lte_bar_time_strict_causal",
+    "data_source_clock": "utc_epoch_seconds",
+}
 
 
 def _asset_class_to_bucket(asset_class: str) -> str:
@@ -65,11 +74,13 @@ def _build_risk_timeline(
             b_scale = float(b_scales[bucket_key])
         else:
             b_scale = g_scale
+        raw_regime = str(r.get("regime", "NORMAL") or "").strip().upper()
+        norm_regime = raw_regime if raw_regime in REGIME_NAMES else "UNKNOWN"
         parsed.append(
             GlobalRiskState(
                 ref_date=str(r.get("ref_date", "")),
                 release_time=rel_ts,
-                regime=r.get("regime", "NORMAL"),
+                regime=norm_regime,
                 composite_stress_score=float(r.get("composite_stress_score", 0.0)),
                 stress_slope_5d=float(r.get("stress_slope_5d", 0.0)),
                 global_position_scale=g_scale,
@@ -348,14 +359,231 @@ def _check_exit_trigger(
     return None
 
 
+def _percentile(sorted_vals: list[float], q: float) -> float:
+    """对已升序排列的非空序列按线性插值法计算分位数。"""
+    if len(sorted_vals) == 1:
+        return sorted_vals[0]
+    pos = (len(sorted_vals) - 1) * q
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    if lo == hi:
+        return sorted_vals[lo]
+    return sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (pos - lo)
+
+
+def _reconcile_regime_net_profits(
+    regime_exact: dict[str, float],
+    active_regimes: list[str],
+    total_net_exact: float,
+) -> dict[str, float]:
+    """用最大余额法将各活跃体制的精确净盈亏对齐到总净盈亏（美分精度，零尾差）。"""
+    rounded_cents: dict[str, int] = {k: int(round(v * 100.0)) for k, v in regime_exact.items()}
+    if not active_regimes:
+        return {k: round(c / 100.0, 2) + 0.0 for k, c in rounded_cents.items()}
+
+    target_cents = int(round(total_net_exact * 100.0))
+    diff_cents = target_cents - sum(rounded_cents[k] for k in active_regimes)
+    if diff_cents != 0:
+        step = 1 if diff_cents > 0 else -1
+        # 正差额优先补给向下舍入残差最大的体制，负差额优先扣减向上舍入残差最大的体制
+        ranked = sorted(
+            active_regimes,
+            key=lambda k: (regime_exact[k] * 100.0 - rounded_cents[k]) * step,
+            reverse=True,
+        )
+        for idx in range(abs(diff_cents)):
+            key = ranked[idx % len(ranked)]
+            rounded_cents[key] += step
+
+    return {k: round(c / 100.0, 2) + 0.0 for k, c in rounded_cents.items()}
+
+
+def _compute_regime_breakdown(
+    trade_records: list[dict[str, Any]],
+    regime_bar_counts: dict[str, int],
+    regime_daily_rets: dict[str, list[float]],
+    total_net_exact: float,
+) -> dict[str, dict[str, Any]]:
+    """按进场 L0 体制聚合交易绩效并消除逐笔舍入累计尾差。"""
+    grouped: dict[str, list[dict[str, Any]]] = {k: [] for k in REGIME_NAMES}
+    for rec in trade_records:
+        raw_reg = str(rec.get("entry_regime", "UNKNOWN") or "").strip().upper()
+        reg_key = raw_reg if raw_reg in REGIME_NAMES else "UNKNOWN"
+        grouped[reg_key].append(rec)
+
+    regime_exact = {k: sum(r["net_usd_exact"] for r in grouped.get(k, [])) for k in REGIME_NAMES}
+    active_regimes = [k for k in REGIME_NAMES if grouped.get(k)]
+    reconciled_nets = _reconcile_regime_net_profits(regime_exact, active_regimes, total_net_exact)
+
+    breakdown: dict[str, dict[str, Any]] = {}
+    for reg_name in REGIME_NAMES:
+        r_recs = grouped.get(reg_name, [])
+        r_rets = regime_daily_rets.get(reg_name, [])
+        if regime_bar_counts.get(reg_name, 0) == 0 and not r_recs:
+            continue
+        r_wins = sum(1 for r in r_recs if r["net_usd_exact"] > 0.0)
+        r_sharpe = 0.0
+        if len(r_rets) >= 5:
+            r_std = statistics.stdev(r_rets)
+            if r_std > 1e-12:
+                r_sharpe = round((statistics.mean(r_rets) / r_std) * math.sqrt(252.0), 3)
+        breakdown[reg_name] = {
+            "bars_count": regime_bar_counts.get(reg_name, 0),
+            "days_count": len(r_rets),
+            "trades_count": len(r_recs),
+            "win_rate": round(r_wins / len(r_recs), 4) if r_recs else 0.0,
+            "net_profit_usd": reconciled_nets.get(reg_name, 0.0),
+            "sharpe_annual": r_sharpe,
+        }
+    return breakdown
+
+
+def _compute_r_multiple_summary(
+    trade_records: list[dict[str, Any]],
+    max_underwater_days: float,
+) -> dict[str, Any]:
+    """计算机构级 R 倍数分布、盈亏比、收益集中度与最长水下天数。"""
+    r_vals = sorted(float(r["r_multiple"]) for r in trade_records if r.get("r_multiple") is not None)
+    win_nets = [float(r["net_usd_exact"]) for r in trade_records if float(r["net_usd_exact"]) > 0.0]
+    loss_nets = [float(r["net_usd_exact"]) for r in trade_records if float(r["net_usd_exact"]) < 0.0]
+
+    gross_wins = sum(win_nets)
+    gross_losses_abs = abs(sum(loss_nets))
+    profit_factor = round(gross_wins / gross_losses_abs, 4) if gross_losses_abs > 1e-12 else None
+
+    avg_win_exact = statistics.mean(win_nets) if win_nets else 0.0
+    avg_loss_exact = statistics.mean(loss_nets) if loss_nets else 0.0
+    payoff_ratio = round(avg_win_exact / abs(avg_loss_exact), 4) if abs(avg_loss_exact) > 1e-12 else None
+
+    if gross_wins > 1e-12:
+        sorted_wins = sorted(win_nets, reverse=True)
+        max_single_share = round((sorted_wins[0] / gross_wins) * 100.0, 2)
+        top5_share = round((sum(sorted_wins[:5]) / gross_wins) * 100.0, 2)
+    else:
+        max_single_share = 0.0
+        top5_share = 0.0
+
+    # 按平仓顺序统计最长连续亏损笔数（盈利或平手归零）
+    max_consecutive_losses = 0
+    cur_loss_streak = 0
+    for rec in trade_records:
+        if float(rec["net_usd_exact"]) < 0.0:
+            cur_loss_streak += 1
+            if cur_loss_streak > max_consecutive_losses:
+                max_consecutive_losses = cur_loss_streak
+        else:
+            cur_loss_streak = 0
+
+    return {
+        "trades_with_risk": len(r_vals),
+        "mean_r": round(statistics.mean(r_vals), 4) if r_vals else None,
+        "median_r": round(_percentile(r_vals, 0.5), 4) if r_vals else None,
+        "p10_r": round(_percentile(r_vals, 0.1), 4) if r_vals else None,
+        "p90_r": round(_percentile(r_vals, 0.9), 4) if r_vals else None,
+        "max_r": round(r_vals[-1], 4) if r_vals else None,
+        "min_r": round(r_vals[0], 4) if r_vals else None,
+        "profit_factor": profit_factor,
+        "avg_win_usd": round(avg_win_exact, 2) + 0.0,
+        "avg_loss_usd": round(avg_loss_exact, 2) + 0.0,
+        "payoff_ratio": payoff_ratio,
+        "max_single_trade_profit_share_pct": max_single_share,
+        "top5_profit_share_pct": top5_share,
+        "max_underwater_days": round(max_underwater_days, 2) + 0.0,
+        "max_consecutive_losses": max_consecutive_losses,
+    }
+
+
+def _compute_long_short_breakdown(trade_records: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """分多空方向统计交易次数、胜率、毛利、净利与 Swap 成本（负值表示赚息）。"""
+    result: dict[str, dict[str, Any]] = {}
+    for label, direction in (("long", 1), ("short", -1)):
+        side = [r for r in trade_records if r["direction"] == direction]
+        wins = sum(1 for r in side if r["net_usd_exact"] > 0.0)
+        result[label] = {
+            "trades": len(side),
+            "win_rate": round(wins / len(side), 4) if side else 0.0,
+            "net_profit_usd": round(sum(r["net_usd_exact"] for r in side), 2) + 0.0,
+            "gross_profit_usd": round(sum(r["gross_usd_exact"] for r in side), 2) + 0.0,
+            "swap_cost_usd": round(-sum(r["swap_usd_exact"] for r in side), 2) + 0.0,
+        }
+    return result
+
+
+def _compute_buy_and_hold_benchmark(
+    bars: list[Bar],
+    spec: SymbolSpec,
+    strategy_net_return_pct: float,
+) -> dict[str, Any]:
+    """基于同一 K 线序列首根 open 至末根 close 计算 Buy & Hold 基准与超额收益。"""
+    start_price = bars[0].open
+    end_price = bars[-1].close
+    bh_net_return_pct = ((end_price - start_price) / start_price) * 100.0 if start_price > 0.0 else 0.0
+
+    bh_peak = start_price
+    bh_max_dd = 0.0
+    bh_daily_price: dict[str, float] = {}
+    for b in bars:
+        bh_peak = max(bh_peak, b.close)
+        if bh_peak > 0.0:
+            bh_max_dd = max(bh_max_dd, ((bh_peak - b.close) / bh_peak) * 100.0)
+        day_key = datetime.fromtimestamp(b.time, tz=timezone.utc).strftime("%Y-%m-%d")
+        bh_daily_price[day_key] = b.close
+
+    bh_daily_rets: list[float] = []
+    prev_price = start_price
+    for d in sorted(bh_daily_price):
+        cur_price = bh_daily_price[d]
+        bh_daily_rets.append((cur_price - prev_price) / prev_price if prev_price > 0.0 else 0.0)
+        prev_price = cur_price
+
+    bh_sharpe = 0.0
+    if len(bh_daily_rets) >= 5:
+        std_d = statistics.stdev(bh_daily_rets)
+        if std_d > 1e-12:
+            bh_sharpe = (statistics.mean(bh_daily_rets) / std_d) * math.sqrt(252.0)
+
+    strat_ret_rounded = round(strategy_net_return_pct, 2)
+    bh_ret_rounded = round(bh_net_return_pct, 2)
+    price_digits = max(spec.digits, 4)
+    return {
+        "start_price": round(start_price, price_digits),
+        "end_price": round(end_price, price_digits),
+        "net_return_pct": bh_ret_rounded,
+        "max_dd_pct": round(bh_max_dd, 2),
+        "sharpe": round(bh_sharpe, 3),
+        "excess_return_pct": round(strat_ret_rounded - bh_ret_rounded, 2),
+    }
+
+
+def _build_swap_spec_snapshot(spec: SymbolSpec) -> dict[str, Any]:
+    """原样回显本次回测生效的合约 Swap 与风控规格快照。"""
+    return {
+        "swap_long": spec.swap_long,
+        "swap_short": spec.swap_short,
+        "swap_mode": spec.swap_mode,
+        "swap_rollover3days": spec.swap_rollover3days,
+        "default_slippage_points": spec.default_slippage_points,
+        "max_lots_cap": spec.max_lots_cap,
+    }
+
+
 def run_backtest(payload: dict[str, Any]) -> dict[str, Any]:
     spec_dict = dict(payload["spec"])
     spec_dict.setdefault("asset_class", "METAL")
     spec = SymbolSpec(**spec_dict)
+    raw_initial_equity = payload.get("initial_equity", 10000.0)
+    if isinstance(raw_initial_equity, bool):
+        raise ValueError("initial_equity 必须为有限正数")
+    initial_equity = float(raw_initial_equity)
+    if not math.isfinite(initial_equity) or initial_equity <= 0.0:
+        raise ValueError(f"initial_equity 必须为有限正数，当前值: {initial_equity}")
+    if not math.isfinite(spec.point) or spec.point <= 0.0:
+        raise ValueError(f"spec.point 必须为有限正数，当前值: {spec.point}")
+    if not math.isfinite(spec.trade_tick_size) or spec.trade_tick_size <= 0.0:
+        raise ValueError(f"spec.trade_tick_size 必须为有限正数，当前值: {spec.trade_tick_size}")
     bars = [Bar(**b) for b in payload["bars"]]
     strategy = _load_strategy(payload["strategy_file"], payload.get("params", {}))
-    initial_equity = float(payload.get("initial_equity", 10000.0))
-    n_trials = int(payload.get("n_trials", 1))
+    n_trials = max(1, int(payload.get("n_trials", 1)))
     min_trades = int(payload.get("min_trades", 15))
     rollover_hour_utc = int(payload.get("rollover_hour_utc", 21))
     include_trades = bool(payload.get("include_trades", False))
@@ -376,10 +604,13 @@ def run_backtest(payload: dict[str, Any]) -> dict[str, Any]:
 
     equity = initial_equity
     peak_equity = initial_equity
+    peak_ts = bars[0].time
+    max_underwater_sec = 0
     max_drawdown_pct = 0.0
     gross_pnl_total = 0.0
     spread_slippage_cost_total = 0.0
     gap_slippage_cost_total = 0.0
+    gap_through_sl_loss_total = 0.0
     swap_net_total_usd = 0.0
     cost_total_usd = 0.0
     rollover_nights = 0
@@ -393,9 +624,10 @@ def run_backtest(payload: dict[str, Any]) -> dict[str, Any]:
     pos: dict[str, Any] | None = None
     pending_signal: Signal | None = None
     trades: list[dict[str, Any]] = []
+    trade_records: list[dict[str, Any]] = []
     daily_equity: dict[str, float] = {}
     daily_regime: dict[str, str] = {}
-    regime_bar_counts: dict[str, int] = {k: 0 for k in ("NORMAL", "FRAGILE", "STRESS", "CRISIS", "UNKNOWN")}
+    regime_bar_counts: dict[str, int] = {k: 0 for k in REGIME_NAMES}
 
     def close_position(
         exit_price_raw: float,
@@ -405,7 +637,8 @@ def run_backtest(payload: dict[str, Any]) -> dict[str, Any]:
         slippage_multiplier: float = 1.0,
     ) -> None:
         nonlocal pos, equity, gross_pnl_total, spread_slippage_cost_total
-        nonlocal gap_slippage_cost_total, swap_net_total_usd, cost_total_usd
+        nonlocal gap_slippage_cost_total, gap_through_sl_loss_total
+        nonlocal swap_net_total_usd, cost_total_usd
         if pos is None:
             return
         d = pos["direction"]
@@ -430,12 +663,30 @@ def run_backtest(payload: dict[str, Any]) -> dict[str, Any]:
         net_usd = price_net_usd + trade_swap_usd
         cost_usd = price_cost_usd - trade_swap_usd
 
+        if reason == "stop_loss_gap":
+            sl_price = float(pos["sl"])
+            gap_diff = max(0.0, sl_price - exit_price_raw) if d == 1 else max(0.0, exit_price_raw - sl_price)
+            gap_through_sl_loss_total += (gap_diff / spec.point) * val_per_point_per_lot * lots
+
+        initial_risk_usd = float(pos.get("initial_risk_usd", 0.0))
+        r_multiple = (net_usd / initial_risk_usd) if initial_risk_usd > 1e-12 else None
+
         equity += net_usd
         gross_pnl_total += gross_usd
         spread_slippage_cost_total += spread_slip_usd
         gap_slippage_cost_total += extra_gap_slip_usd
         swap_net_total_usd += trade_swap_usd
         cost_total_usd += cost_usd
+        entry_regime = str(pos.get("entry_regime", "UNKNOWN"))
+        trade_records.append({
+            "direction": d,
+            "entry_regime": entry_regime,
+            "gross_usd_exact": gross_usd,
+            "net_usd_exact": net_usd,
+            "swap_usd_exact": trade_swap_usd,
+            "initial_risk_usd": initial_risk_usd,
+            "r_multiple": r_multiple,
+        })
         trades.append({
             "entry_time": pos["entry_time"],
             "exit_time": exit_time,
@@ -448,7 +699,7 @@ def run_backtest(payload: dict[str, Any]) -> dict[str, Any]:
             "swap_usd": round(trade_swap_usd, 2) + 0.0,
             "gap_slippage_usd": round(extra_gap_slip_usd, 2) + 0.0,
             "reason": reason,
-            "entry_regime": pos.get("entry_regime", "UNKNOWN"),
+            "entry_regime": entry_regime,
         })
         pos = None
 
@@ -523,6 +774,11 @@ def run_backtest(payload: dict[str, Any]) -> dict[str, Any]:
                                 entry_exec = bar.open - half_spread - slippage_price
                                 sl_price = entry_exec + sig.stop_loss_points * spec.point
                                 tp_price = (entry_exec - sig.take_profit_points * spec.point) if sig.take_profit_points > 0 else 0.0
+                            initial_risk_usd = (
+                                abs(entry_exec - sl_price) * (val_per_point_per_lot / spec.point) * lots
+                                if spec.point > 0.0
+                                else 0.0
+                            )
                             pos = {
                                 "direction": sig.direction,
                                 "lots": lots,
@@ -530,6 +786,8 @@ def run_backtest(payload: dict[str, Any]) -> dict[str, Any]:
                                 "entry_exec": entry_exec,
                                 "entry_time": bar.time,
                                 "sl": sl_price,
+                                "initial_sl": sl_price,
+                                "initial_risk_usd": initial_risk_usd,
                                 "tp": tp_price,
                                 "entry_regime": cur_regime,
                                 "swap_accrued_usd": 0.0,
@@ -544,12 +802,16 @@ def run_backtest(payload: dict[str, Any]) -> dict[str, Any]:
                     gap_stop_count += 1
                 close_position(exit_raw, bar.time, exit_reason, bar.spread, slippage_multiplier=slip_mult)
 
-        # 3. 更新日终净值曲线（含浮动盈亏与累计未结 Swap）与最大回撤
+        # 3. 更新日终净值曲线（含浮动盈亏与累计未结 Swap）、最大回撤与最长水下时长
         mtm_equity = equity
         if pos is not None:
             unrealized_pts = ((bar.close - pos["entry_exec"]) * pos["direction"]) / spec.point
             mtm_equity += unrealized_pts * val_per_point_per_lot * pos["lots"] + pos["swap_accrued_usd"]
-        peak_equity = max(peak_equity, mtm_equity)
+        if mtm_equity >= peak_equity - 1e-9:
+            peak_equity = max(peak_equity, mtm_equity)
+            peak_ts = bar.time
+        else:
+            max_underwater_sec = max(max_underwater_sec, bar.time - peak_ts)
         if peak_equity > 0:
             dd_pct = ((peak_equity - mtm_equity) / peak_equity) * 100.0
             max_drawdown_pct = max(max_drawdown_pct, dd_pct)
@@ -571,10 +833,14 @@ def run_backtest(payload: dict[str, Any]) -> dict[str, Any]:
         close_position(bars[-1].close, bars[-1].time, "end_of_test", bars[-1].spread)
         day_key = datetime.fromtimestamp(bars[-1].time, tz=timezone.utc).strftime("%Y-%m-%d")
         daily_equity[day_key] = equity
+        if equity < peak_equity - 1e-9:
+            max_underwater_sec = max(max_underwater_sec, bars[-1].time - peak_ts)
+            if peak_equity > 0:
+                max_drawdown_pct = max(max_drawdown_pct, ((peak_equity - equity) / peak_equity) * 100.0)
 
     sorted_days = sorted(daily_equity)
     daily_rets: list[float] = []
-    regime_daily_rets: dict[str, list[float]] = {k: [] for k in ("NORMAL", "FRAGILE", "STRESS", "CRISIS", "UNKNOWN")}
+    regime_daily_rets: dict[str, list[float]] = {k: [] for k in REGIME_NAMES}
     prev_eq = initial_equity
     for d in sorted_days:
         cur_eq = daily_equity[d]
@@ -592,43 +858,35 @@ def run_backtest(payload: dict[str, Any]) -> dict[str, Any]:
             sharpe_daily = statistics.mean(daily_rets) / std_d
             sharpe_annual = sharpe_daily * math.sqrt(252.0)
 
-    # 分体制绩效归因表
-    regime_breakdown: dict[str, dict[str, Any]] = {}
-    for reg_name in ("NORMAL", "FRAGILE", "STRESS", "CRISIS", "UNKNOWN"):
-        r_trades = [t for t in trades if t.get("entry_regime") == reg_name]
-        r_rets = regime_daily_rets.get(reg_name, [])
-        if regime_bar_counts.get(reg_name, 0) == 0 and not r_trades:
-            continue
-        r_wins = sum(1 for t in r_trades if t["net_usd"] > 0)
-        r_net = round(sum(t["net_usd"] for t in r_trades), 2)
-        r_sharpe = 0.0
-        if len(r_rets) >= 5:
-            r_std = statistics.stdev(r_rets)
-            if r_std > 1e-12:
-                r_sharpe = round((statistics.mean(r_rets) / r_std) * math.sqrt(252.0), 3)
-        regime_breakdown[reg_name] = {
-            "bars_count": regime_bar_counts.get(reg_name, 0),
-            "days_count": len(r_rets),
-            "trades_count": len(r_trades),
-            "win_rate": round(r_wins / len(r_trades), 4) if r_trades else 0.0,
-            "net_profit_usd": r_net,
-            "sharpe_annual": r_sharpe,
-        }
-
-    wins = sum(1 for t in trades if t["net_usd"] > 0)
+    wins = sum(1 for r in trade_records if r["net_usd_exact"] > 0.0)
     trades_count = len(trades)
     win_rate = (wins / trades_count) if trades_count > 0 else 0.0
     net_profit = equity - initial_equity
     net_return_pct = (net_profit / initial_equity) * 100.0
     swap_cost_usd = -swap_net_total_usd
     cost_drag_ratio = (cost_total_usd / gross_pnl_total) if gross_pnl_total > 0 else None
-    risk_coverage_pct = round((bars_with_risk / len(bars)) * 100.0, 2) if bars else 0.0
+    l0_gate_active = l0_mode != "off"
+    risk_history_coverage_pct = round((bars_with_risk / len(bars)) * 100.0, 2) if bars else 0.0
+    risk_coverage_pct = risk_history_coverage_pct if l0_gate_active else 0.0
+    gap_extra_slippage_usd = round(gap_slippage_cost_total, 2) + 0.0
+
+    regime_breakdown = _compute_regime_breakdown(
+        trade_records, regime_bar_counts, regime_daily_rets, net_profit
+    )
+    r_multiple_summary = _compute_r_multiple_summary(
+        trade_records, max_underwater_sec / 86400.0
+    )
+    long_short_breakdown = _compute_long_short_breakdown(trade_records)
+    buy_and_hold_benchmark = _compute_buy_and_hold_benchmark(bars, spec, net_return_pct)
+    swap_spec_snapshot = _build_swap_spec_snapshot(spec)
 
     result: dict[str, Any] = {
         "symbol": spec.symbol,
         "asset_class": spec.asset_class,
         "l0_risk_gate_mode": l0_mode,
+        "l0_gate_active": l0_gate_active,
         "risk_coverage_pct": risk_coverage_pct,
+        "risk_history_coverage_pct": risk_history_coverage_pct,
         "l0_filtered_signals": l0_filtered_signals,
         "bars_count": len(bars),
         "start_ts": bars[0].time,
@@ -640,7 +898,9 @@ def run_backtest(payload: dict[str, Any]) -> dict[str, Any]:
         "gross_profit": round(gross_pnl_total, 2),
         "spread_slippage_cost_usd": round(spread_slippage_cost_total, 2) + 0.0,
         "swap_cost_usd": round(swap_cost_usd, 2) + 0.0,
-        "gap_slippage_cost_usd": round(gap_slippage_cost_total, 2) + 0.0,
+        "gap_slippage_cost_usd": gap_extra_slippage_usd,
+        "gap_extra_slippage_usd": gap_extra_slippage_usd,
+        "gap_through_sl_loss_usd": round(gap_through_sl_loss_total, 2) + 0.0,
         "total_cost_usd": round(cost_total_usd, 2) + 0.0,
         "cost_drag_ratio": round(cost_drag_ratio, 4) if cost_drag_ratio is not None else None,
         "rollover_nights": rollover_nights,
@@ -654,6 +914,11 @@ def run_backtest(payload: dict[str, Any]) -> dict[str, Any]:
         "rejected_signals": rejected_signals,
         "min_trades_met": trades_count >= min_trades,
         "regime_breakdown": regime_breakdown,
+        "r_multiple_summary": r_multiple_summary,
+        "long_short_breakdown": long_short_breakdown,
+        "buy_and_hold_benchmark": buy_and_hold_benchmark,
+        "swap_spec_snapshot": swap_spec_snapshot,
+        "execution_protocol": dict(EXECUTION_PROTOCOL),
     }
     if include_trades:
         result["trades"] = trades

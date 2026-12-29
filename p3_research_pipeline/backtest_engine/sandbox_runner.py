@@ -21,13 +21,14 @@ def execute_in_sandbox(
     spec: dict[str, Any],
     bars: list[dict[str, Any]],
     params: dict[str, Any] | None = None,
-    initial_equity: float = 10000.0,
+    initial_equity: float = 100000.0,
     n_trials: int = 1,
-    min_trades: int = 15,
+    min_trades: int = 30,
     timeout_sec: int = 60,
     risk_history: list[dict[str, Any]] | None = None,
-    l0_risk_gate_mode: str = "off",
+    l0_risk_gate_mode: str = "scale_and_halt_crisis",
     allow_local_fallback: bool = False,
+    global_risk_history: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """执行 AST 静态检查并在断网只读 Docker 容器中完成确定性回测。"""
     ok, violations = audit_strategy_source(strategy_source)
@@ -37,6 +38,9 @@ def execute_in_sandbox(
             "violations": violations,
             "metrics": None,
         }
+
+    effective_risk_history = risk_history if risk_history is not None else (global_risk_history or [])
+    effective_n_trials = max(1, int(n_trials))
 
     tmpdir = tempfile.mkdtemp(prefix="quant_sbx_")
     try:
@@ -57,11 +61,11 @@ def execute_in_sandbox(
             "params": params or {},
             "spec": spec,
             "bars": bars,
-            "initial_equity": initial_equity,
-            "n_trials": n_trials,
-            "min_trades": min_trades,
-            "risk_history": risk_history or [],
-            "l0_risk_gate_mode": l0_risk_gate_mode,
+            "initial_equity": float(initial_equity),
+            "n_trials": effective_n_trials,
+            "min_trades": int(min_trades),
+            "risk_history": effective_risk_history,
+            "l0_risk_gate_mode": str(l0_risk_gate_mode or "scale_and_halt_crisis").strip().lower(),
         }
         input_path = os.path.join(tmpdir, "job_input.json")
         with open(input_path, "w", encoding="utf-8") as fh:
